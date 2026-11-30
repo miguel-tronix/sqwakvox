@@ -1372,16 +1372,28 @@ class DocSession:
         model_id: str | None = None,
         api_key: str | None = None,
         source: str | None = None,
+        *,
+        remember: bool = True,
     ) -> Job:
-        """Send *query* to the active document's agent; returns a :class:`Job`."""
+        """Send *query* to the active document's agent; returns a :class:`Job`.
+
+        ``model_id`` and ``api_key`` apply to this call and, by default, also
+        update the session-wide defaults. Set ``remember=False`` to keep them
+        call-scoped (used by presenters such as ACP that keep per-client
+        credentials).
+        """
         source = source or self._active_source
         if source is None:
             raise ValueError("No active document loaded")
-        if model_id:
+        if model_id and remember:
             self.model_id = model_id
-        if api_key:
+        if api_key and remember:
             self._api_key = api_key.strip()
-        return self._submit(self._ask(source, query), kind="ask", source=source)
+        return self._submit(
+            self._ask(source, query, model_id=model_id, api_key=api_key),
+            kind="ask",
+            source=source,
+        )
 
     def ask_and_wait(
         self,
@@ -1389,21 +1401,32 @@ class DocSession:
         model_id: str | None = None,
         api_key: str | None = None,
         source: str | None = None,
+        *,
+        remember: bool = True,
     ) -> dict[str, Any]:
-        return self.wait_job(self.ask(query, model_id, api_key, source).job_id)
+        return self.wait_job(
+            self.ask(query, model_id, api_key, source, remember=remember).job_id
+        )
 
-    async def _ask(self, source: str, user_query: str) -> dict[str, Any]:
+    async def _ask(
+        self,
+        source: str,
+        user_query: str,
+        *,
+        model_id: str | None = None,
+        api_key: str | None = None,
+    ) -> dict[str, Any]:
         """Post-parse → publish → execute_agent, streaming results as events."""
         loaded = self.loaded_documents.get(source)
         if loaded is None:
             return {"ok": False, "error": "Document not loaded."}
         domain_id = loaded.domain_id
-        model_id = self.model_id
+        model_id = model_id or self.model_id
         chat_logger.info("User query (%s): %s", domain_id, user_query)
         self.append_chat(source, "user", user_query)
 
-        # The worker's own environment is the fallback (see ModelProvider).
-        key = self._api_key or ModelProvider.resolve_key(model_id)[1]
+        # Per-call key wins; then the session default; then the worker env.
+        key = (api_key or "").strip() or self._api_key or ModelProvider.resolve_key(model_id)[1]
         if not key:
             message = (
                 "No API key available. Provide one in the sidebar or set the "

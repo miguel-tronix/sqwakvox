@@ -451,6 +451,23 @@ def test_ask_records_the_answer_in_the_transcript(session: DocSession) -> None:
     assert session.presenter.queries[0]["api_key"] == "k" * 20
 
 
+def test_ask_remember_false_keeps_per_call_credentials(session: DocSession) -> None:
+    session.open_document_and_wait("/tmp/report.pdf")
+    original_model = session.model_id
+
+    result = session.ask_and_wait(
+        "what is the revenue?",
+        "anthropic:claude-4.6",
+        "k" * 20,
+        remember=False,
+    )
+
+    assert result["ok"] is True
+    assert session.presenter.queries[0]["model_id"] == "anthropic:claude-4.6"
+    assert session.presenter.queries[0]["api_key"] == "k" * 20
+    assert session.model_id == original_model
+
+
 def test_ask_without_a_document_raises(session: DocSession) -> None:
     with pytest.raises(ValueError):
         session.ask("hello")

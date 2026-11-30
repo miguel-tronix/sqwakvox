@@ -30,6 +30,7 @@ import asyncio
 import contextlib
 import importlib.metadata
 import logging
+import os
 import shlex
 import sys
 import uuid
@@ -101,6 +102,7 @@ from sqwakvox.doc_session import (
     SessionEvent,
     get_session,
 )
+from sqwakvox.models import ModelProvider
 
 logger = logging.getLogger(__name__)
 
@@ -137,6 +139,39 @@ def _package_version() -> str:
 
 def _utc_now_iso() -> str:
     return datetime.now(UTC).isoformat().replace("+00:00", "Z")
+
+
+def _provider_of(model_id: str) -> str:
+    """Provider prefix for a ``provider:model`` id (e.g. ``openai``)."""
+    return model_id.split(":", 1)[0].strip().lower()
+
+
+def _known_providers() -> dict[str, str]:
+    """Map every selectable provider prefix to the env var that holds its key."""
+    providers: dict[str, str] = {}
+    for model_id, meta in ModelProvider.MAP.items():
+        providers.setdefault(_provider_of(model_id), str(meta.get("env_var", "")))
+    return providers
+
+
+def _normalize_provider(value: str) -> str | None:
+    """Accept a bare provider (``openai``) or a full model id (``openai:...``)."""
+    candidate = value.strip().lower()
+    providers = _known_providers()
+    if candidate in providers:
+        return candidate
+    prefix = _provider_of(candidate)
+    return prefix if prefix in providers else None
+
+
+def _key_status(provider: str, state: _ACPSessionState) -> str:
+    """Describe where a provider key comes from without revealing the key."""
+    if state.api_keys.get(provider):
+        return "session key"
+    env_var = _known_providers().get(provider, "")
+    if env_var and os.environ.get(env_var, "").strip():
+        return "environment key"
+    return "key not set"
 
 
 #: Default character limit for inline page/document display (use ``/show full``
@@ -179,6 +214,16 @@ def _available_commands() -> list[AvailableCommand]:
         _cmd("search", "Search SWE FTS5 indexed chunks", "<query>"),
         _cmd("skills", "List stored SWE skills"),
         _cmd("clear", "Clear chat history for the active document"),
+        _cmd(
+            "model",
+            "Show or choose the LLM model for this session",
+            "[provider:model]",
+        ),
+        _cmd(
+            "key",
+            "Set, show, or clear an in-memory API key for a provider",
+            "[provider] [api-key] | clear [provider]",
+        ),
         _cmd("status", "Show active document, model, domain, running jobs, and workers"),
     ]
 
@@ -251,18 +296,23 @@ def _format_docs(docs: list[dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
-def _format_status(snapshot: dict[str, Any], domain_id: str) -> str:
+def _format_status(
+    snapshot: dict[str, Any], domain_id: str, state: _ACPSessionState
+) -> str:
     active = snapshot.get("active_document_name") or "(none)"
     docs = snapshot.get("documents") or []
     jobs = snapshot.get("jobs") or []
     workers = snapshot.get("workers") or []
     mcp_servers = [s.get("name", "?") for s in (snapshot.get("mcp_servers") or [])]
+    model_id = state.model_id or str(snapshot.get("model_id", ""))
+    provider = _provider_of(model_id)
     lines = [
         "### Sqwakvox Session Status",
         f"- **Active document:** `{active}`",
         f"- **Default expert domain:** `{domain_id}`",
         f"- **Active document domain:** `{snapshot.get('active_domain_id', domain_id)}`",
-        f"- **Model:** `{snapshot.get('model_id', '')}`",
+        f"- **Model:** `{model_id}`",
+        f"- **API key ({provider or 'model'}):** {_key_status(provider, state)}",
         f"- **Open documents:** {len(docs)}",
         f"- **Running jobs:** {len(jobs)}",
         f"- **Managed workers:** {', '.join(f'`{w}`' for w in workers) if workers else 'none'}",
@@ -358,6 +408,9 @@ class _ACPSessionState:
     session_id: str
     cwd: str
     domain_id: str
+    model_id: str = ""
+    #: Provider prefix -> API key, kept in memory for this ACP session only.
+    api_keys: dict[str, str] = field(default_factory=dict, repr=False)
     updated_at: str = field(default_factory=_utc_now_iso)
     title: str | None = None
     active_job_id: str | None = None
@@ -377,6 +430,7 @@ class SqwakvoxACPAgent:
     ) -> None:
         self._session = session if session is not None else get_session()
         self._default_domain = default_domain
+        self._default_model = default_model or self._session.model_id
         if default_model:
             self._session.set_credentials(default_model, "")
         self._conn: Client | None = None
@@ -431,6 +485,7 @@ class SqwakvoxACPAgent:
             session_id=session_id,
             cwd=cwd,
             domain_id=self._default_domain,
+            model_id=self._default_model,
         )
         self._sessions[session_id] = state
         if mcp_servers:
@@ -459,10 +514,12 @@ class SqwakvoxACPAgent:
                 session_id=session_id,
                 cwd=cwd,
                 domain_id=self._session.domain_of(None) or self._default_domain,
+                model_id=self._default_model,
             )
             self._sessions[session_id] = state
         else:
             state.cwd = cwd or state.cwd
+            state.model_id = state.model_id or self._default_model
             state.updated_at = _utc_now_iso()
         if mcp_servers:
             self._register_client_mcp_servers(mcp_servers)
@@ -566,6 +623,8 @@ class SqwakvoxACPAgent:
                 raise RequestError.invalid_params(
                     {"value": f"Unknown model '{str_value}'. Available: {sorted(valid_models)}"}
                 )
+            state.model_id = str_value
+            # Keep the DocSession default in sync for the TUI/web presenters.
             self._session.set_credentials(str_value, "")
         else:
             raise RequestError.invalid_params({"configId": f"Unknown config option '{config_id}'."})
@@ -600,7 +659,8 @@ class SqwakvoxACPAgent:
                 value=str(m["model_id"]),
                 name=str(m["friendly_name"]),
                 description=(
-                    f"{m['env_var']} ({'configured' if m.get('configured') else 'not set'})"
+                    f"{m['env_var']} "
+                    f"({_key_status(_provider_of(str(m['model_id'])), state)})"
                 ),
             )
             for m in self._session.list_models()
@@ -617,9 +677,12 @@ class SqwakvoxACPAgent:
             SessionConfigOptionSelect(
                 id="model",
                 name="Model",
-                description="LLM model used for document chat queries",
+                description=(
+                    "LLM model used for document chat queries. Use "
+                    "`/key <provider> <api-key>` to add a key for this session."
+                ),
                 category="model",
-                current_value=self._session.model_id,
+                current_value=state.model_id or self._session.model_id,
                 options=model_opts,
             ),
         ]
@@ -817,9 +880,16 @@ class SqwakvoxACPAgent:
                 await self._send_agent_text(session_id, "No active document to clear chat for.")
             return PromptResponse(stop_reason="end_turn")
 
+        if cmd in ("model", "models"):
+            return await self._handle_model_command(session_id, state, args)
+
+        if cmd in ("key", "keys"):
+            return await self._handle_key_command(session_id, state, args)
+
         if cmd == "status":
             await self._send_agent_text(
-                session_id, _format_status(self._session.snapshot(), state.domain_id)
+                session_id,
+                _format_status(self._session.snapshot(), state.domain_id, state),
             )
             return PromptResponse(stop_reason="end_turn")
 
@@ -838,6 +908,155 @@ class SqwakvoxACPAgent:
         await self._send_agent_text(
             session_id,
             f"Unknown command `/{cmd}`. Use `/help` to list available Sqwakvox commands.",
+        )
+        return PromptResponse(stop_reason="end_turn")
+
+    async def _handle_model_command(
+        self, session_id: str, state: _ACPSessionState, args: list[str]
+    ) -> PromptResponse:
+        models = self._session.list_models()
+        valid = {str(m["model_id"]) for m in models}
+        current = state.model_id or self._session.model_id
+
+        if not args:
+            lines = [f"### Available Models (current: `{current}`)", ""]
+            for model in models:
+                model_id = str(model["model_id"])
+                marker = " **(current)**" if model_id == current else ""
+                status = _key_status(_provider_of(model_id), state)
+                lines.append(
+                    f"- `{model_id}` — {model['friendly_name']} ({status}){marker}"
+                )
+            lines += [
+                "",
+                "Switch with `/model <provider:model>`. Add a key with "
+                "`/key <provider> <api-key>`.",
+            ]
+            await self._send_agent_text(session_id, "\n".join(lines))
+            return PromptResponse(stop_reason="end_turn")
+
+        if len(args) > 1:
+            await self._send_agent_text(
+                session_id, "Usage: `/model <provider:model>` (run `/model` to list)."
+            )
+            return PromptResponse(stop_reason="end_turn")
+
+        requested = args[0].strip()
+        target = requested if requested in valid else None
+        if target is None and ":" not in requested:
+            matches = [mid for mid in valid if _provider_of(mid) == requested.lower()]
+            if len(matches) == 1:
+                target = matches[0]
+        if target is None:
+            await self._send_agent_text(
+                session_id,
+                f"Unknown model `{requested}`. Use `/model` to list the available models.",
+            )
+            return PromptResponse(stop_reason="end_turn")
+
+        state.model_id = target
+        state.updated_at = _utc_now_iso()
+        # Keep the shared DocSession default in sync for other presenters.
+        self._session.set_credentials(target, "")
+        await self._send_update(
+            session_id, ConfigOptionUpdate(config_options=self._build_config_options(state))
+        )
+
+        provider = _provider_of(target)
+        suffix = ""
+        if _key_status(provider, state) == "key not set":
+            env_var = _known_providers().get(provider, "")
+            suffix = (
+                f" No `{provider}` API key is set; add one with "
+                f"`/key {provider} <api-key>`"
+                + (f" or set `{env_var}`." if env_var else ".")
+            )
+        await self._send_agent_text(session_id, f"Model set to `{target}`.{suffix}")
+        return PromptResponse(stop_reason="end_turn")
+
+    async def _handle_key_command(
+        self, session_id: str, state: _ACPSessionState, args: list[str]
+    ) -> PromptResponse:
+        providers = _known_providers()
+
+        if not args:
+            lines = ["### API Keys (in memory, per session)", ""]
+            for provider_name, env_var in providers.items():
+                lines.append(
+                    f"- `{provider_name}` — {_key_status(provider_name, state)} "
+                    f"(environment: `{env_var}`)"
+                )
+            lines += [
+                "",
+                "Set with `/key <provider> <api-key>`, or `/key <api-key>` to use the "
+                "current model's provider. Clear with `/key clear [provider]`.",
+                "Keys are kept in memory only and are never written to disk or echoed back.",
+            ]
+            await self._send_agent_text(session_id, "\n".join(lines))
+            return PromptResponse(stop_reason="end_turn")
+
+        first = args[0].strip()
+        if first.lower() in {"clear", "unset", "reset"}:
+            if len(args) > 1:
+                clear_provider = _normalize_provider(args[1])
+                if clear_provider is None:
+                    await self._send_agent_text(
+                        session_id,
+                        f"Unknown provider `{args[1]}`. Known providers: "
+                        f"{', '.join(f'`{p}`' for p in providers)}.",
+                    )
+                    return PromptResponse(stop_reason="end_turn")
+                state.api_keys.pop(clear_provider, None)
+                message = f"Cleared the `{clear_provider}` API key for this session."
+            else:
+                state.api_keys.clear()
+                message = "Cleared all session API keys."
+            state.updated_at = _utc_now_iso()
+            await self._send_update(
+                session_id, ConfigOptionUpdate(config_options=self._build_config_options(state))
+            )
+            await self._send_agent_text(session_id, message)
+            return PromptResponse(stop_reason="end_turn")
+
+        provider = _normalize_provider(first)
+        if provider is not None:
+            if len(args) < 2:
+                await self._send_agent_text(
+                    session_id,
+                    f"Usage: `/key {provider} <api-key>` (or `/key clear {provider}`).",
+                )
+                return PromptResponse(stop_reason="end_turn")
+            if len(args) > 2:
+                await self._send_agent_text(
+                    session_id,
+                    "Usage: `/key <provider> <api-key>` — quote the key if it contains spaces.",
+                )
+                return PromptResponse(stop_reason="end_turn")
+            key = args[1].strip()
+        else:
+            if len(args) != 1:
+                await self._send_agent_text(
+                    session_id,
+                    "Usage: `/key <provider> <api-key>`, `/key <api-key>`, or "
+                    "`/key clear [provider]`.",
+                )
+                return PromptResponse(stop_reason="end_turn")
+            provider = _provider_of(state.model_id or self._session.model_id)
+            key = first
+
+        if not key:
+            await self._send_agent_text(session_id, "API key cannot be empty.")
+            return PromptResponse(stop_reason="end_turn")
+
+        state.api_keys[provider] = key
+        state.updated_at = _utc_now_iso()
+        await self._send_update(
+            session_id, ConfigOptionUpdate(config_options=self._build_config_options(state))
+        )
+        await self._send_agent_text(
+            session_id,
+            f"Stored the `{provider}` API key for this session "
+            f"(in memory only; never written to disk or echoed back).",
         )
         return PromptResponse(stop_reason="end_turn")
 
@@ -1030,7 +1249,13 @@ class SqwakvoxACPAgent:
     async def _run_ask(
         self, session_id: str, state: _ACPSessionState, query: str
     ) -> PromptResponse:
-        job = self._session.ask(query)
+        model_id = state.model_id or self._session.model_id
+        job = self._session.ask(
+            query,
+            model_id=model_id,
+            api_key=state.api_keys.get(_provider_of(model_id), ""),
+            remember=False,
+        )
         result, cancelled = await self._await_job_with_events(
             session_id, state, job, forward_chat=True
         )
