@@ -278,7 +278,7 @@ Capabilities exposed over ACP:
 
 - **Domain & model pickers**: Session modes and config options map to the registered expert domains (`financial`, `swe`) and LLM models.
 - **File attachments**: Attach local PDF, EPUB, or Markdown files (`@file` / resource blocks) to ingest and activate them automatically with live tool-call progress cards.
-- **Slash commands**: `/open`, `/docs`, `/switch`, `/close`, `/page`, `/more`, `/validate`, `/search`, `/skills`, `/clear`, `/status`, and `/help`.
+- **Slash commands**: `/open`, `/show` (`full` / `rendered`), `/docs`, `/switch`, `/close`, `/page`, `/more`, `/validate`, `/search`, `/skills`, `/clear`, `/status`, and `/help`.
 - **Live updates & cancellation**: Progress and guardrail notices stream as thought chunks, answers stream as message chunks, and `session/cancel` revokes the active `DocSession` job cleanly.
 
 ### Keybindings

@@ -11,18 +11,6 @@
         "financial"
       ]
     },
-    "fetch": {
-      "command": "uvx",
-      "args": [
-        "--with",
-        "mcp<2.0",
-        "mcp-server-fetch"
-      ],
-      "client_session_timeout_seconds": 300,
-      "domains": [
-        "swe"
-      ]
-    },
     "skills": {
       "command": ".venv/bin/python",
       "args": [
@@ -34,25 +22,6 @@
         "swe"
       ]
     },
-    "sqlite": {
-      "command": "uvx",
-      "args": [
-        "--with",
-        "mcp<2.0",
-        "mcp-server-sqlite",
-        "--db-path",
-        "sqwakvox_mcp.db"
-      ],
-      "client_session_timeout_seconds": 300
-    },
-    "ascii-charts": {
-      "command": "npx",
-      "args": [
-        "-y",
-        "mcp-ascii-charts"
-      ],
-      "client_session_timeout_seconds": 300
-    },
     "retrieval": {
       "command": ".venv/bin/python",
       "args": [
@@ -63,6 +32,17 @@
       "domains": [
         "swe"
       ]
+    },
+    "mcpd": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "@mozilla-ai/mcpd-proxy"
+      ],
+      "env": {
+        "MCPD_ADDR": "http://127.0.0.1:8090"
+      },
+      "client_session_timeout_seconds": 300
     }
   }
 }

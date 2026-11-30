@@ -1,0 +1,15 @@
+[[servers]]
+  name = "fetch"
+  package = "uvx::mcp-server-fetch@2025.4.7"
+  tools = ["fetch"]
+
+[[servers]]
+  name = "sqlite"
+  package = "uvx::mcp-server-sqlite@2025.4.25"
+  tools = ["append_insight", "create_table", "describe_table", "list_tables", "read_query", "write_query"]
+  required_args = ["--db-path"]
+
+[[servers]]
+  name = "ascii-charts"
+  package = "npx::mcp-ascii-charts"
+  tools = ["create_line_chart", "create_bar_chart", "create_scatter_plot", "create_histogram", "create_sparkline"]
