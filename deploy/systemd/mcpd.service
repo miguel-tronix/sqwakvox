@@ -1,0 +1,17 @@
+[Unit]
+Description=Mozilla AI mcpd (Model Context Protocol Daemon)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/migtronix/app2/sqwakvox
+ExecStart=/home4/migtronix/dev-tools/mcpd/mcpd daemon --dev --config-file /home/migtronix/app2/sqwakvox/.mcpd.toml
+Restart=on-failure
+RestartSec=3
+
+# systemd --user services start with a minimal PATH; ensure uvx and npx are reachable
+Environment=PATH=/home4/migtronix/dev-tools/npm/bin:/home2/app2/.local/bin:/home4/migtronix/.local/bin:/home/migtronix/.local/bin:/home/migtronix/.bun/bin:/usr/local/bin:/usr/bin:/bin
+
+[Install]
+WantedBy=default.target
