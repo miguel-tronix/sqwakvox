@@ -139,6 +139,15 @@ def _utc_now_iso() -> str:
     return datetime.now(UTC).isoformat().replace("+00:00", "Z")
 
 
+#: Default character limit for inline page/document display (use ``/show full``
+#: to stream the entire loaded window without truncation).
+DEFAULT_SHOW_CHARS = 12_000
+#: Opening preview cap shown after ``/open`` or standalone file attachment.
+OPEN_PREVIEW_CHARS = 4_000
+#: Maximum characters emitted per ``AgentMessageChunk`` notification.
+STREAM_CHUNK_CHARS = 8_000
+
+
 def _available_commands() -> list[AvailableCommand]:
     """Slash commands published to ACP clients via ``available_commands_update``."""
 
@@ -156,11 +165,16 @@ def _available_commands() -> list[AvailableCommand]:
             "Ingest and open a document (PDF, EPUB, Markdown, or URL)",
             "<path-or-url> [financial|swe]",
         ),
+        _cmd("show", "Show the active document or current PDF page contents", "[full|rendered]"),
         _cmd("docs", "List open documents, domains, and PDF page ranges"),
         _cmd("switch", "Switch the active document tab", "<index-or-source>"),
         _cmd("close", "Close the active (or specified) document", "[source]"),
-        _cmd("page", "Seek the active PDF to a specific page", "<page-number>"),
-        _cmd("more", "Load the next (down) or earlier (up) PDF page slice", "[down|up]"),
+        _cmd("page", "Seek the active PDF to a specific page and display it", "<page-number>"),
+        _cmd(
+            "more",
+            "Load and display the next (down) or earlier (up) PDF page slice",
+            "[down|up]",
+        ),
         _cmd("validate", "Run financial numerical cross-validation on the active document"),
         _cmd("search", "Search SWE FTS5 indexed chunks", "<query>"),
         _cmd("skills", "List stored SWE skills"),
@@ -293,6 +307,50 @@ def _format_skills(skills: list[dict[str, Any]]) -> str:
         desc = skill.get("description", "")
         lines.append(f"- **`{name}`**{f': {desc}' if desc else ''}")
     return "\n".join(lines)
+
+
+def _truncate_text(text: str, max_chars: int | None) -> tuple[str, bool]:
+    """Truncate *text* cleanly on a line boundary if it exceeds *max_chars*."""
+    if max_chars is None or len(text) <= max_chars:
+        return text, False
+    cut = text.rfind("\n", 0, max_chars)
+    if cut < max_chars // 2:
+        cut = max_chars
+    return text[:cut].rstrip(), True
+
+
+def _format_document_content(
+    detail: dict[str, Any],
+    *,
+    rendered: bool = False,
+    max_chars: int | None = DEFAULT_SHOW_CHARS,
+    body_override: str | None = None,
+) -> str:
+    """Format the active document (or newly loaded page slice) for ACP chat display."""
+    file_name = str(detail.get("file_name") or "document")
+    page_str = _format_page_range(detail.get("page_range") or {})
+    header = f"### `{file_name}`" + (f" ({page_str})" if page_str else "")
+
+    if body_override is not None:
+        raw = body_override.strip()
+    elif rendered:
+        raw = str(detail.get("rendered") or detail.get("markdown") or "").strip()
+    else:
+        raw = str(detail.get("markdown") or detail.get("rendered") or "").strip()
+
+    if not raw:
+        return f"{header}\n\n*(No extracted text content available for this window.)*"
+
+    body, was_truncated = _truncate_text(raw, max_chars)
+    body_block = f"```text\n{body}\n```" if rendered else body
+
+    if was_truncated:
+        footer = (
+            f"\n\n---\n*Showing {len(body):,} of {len(raw):,} chars — "
+            "run `/show full` for the complete loaded window, or `/page <n>` to jump.*"
+        )
+        return f"{header}\n\n{body_block}{footer}"
+    return f"{header}\n\n{body_block}"
 
 
 @dataclass
@@ -600,7 +658,13 @@ class SqwakvoxACPAgent:
             for src in attachments:
                 if state.cancelled:
                     return PromptResponse(stop_reason="cancelled")
-                ok = await self._open_or_activate(session_id, state, src, state.domain_id)
+                ok = await self._open_or_activate(
+                    session_id,
+                    state,
+                    src,
+                    state.domain_id,
+                    show_preview=not bool(text),
+                )
                 if not ok and not text:
                     return PromptResponse(stop_reason="end_turn")
 
@@ -658,7 +722,32 @@ class SqwakvoxACPAgent:
                 return PromptResponse(stop_reason="end_turn")
             source = _resolve_source(args[0], state.cwd)
             domain_id = args[1] if len(args) > 1 else state.domain_id
-            await self._open_or_activate(session_id, state, source, domain_id, force_open=True)
+            await self._open_or_activate(
+                session_id,
+                state,
+                source,
+                domain_id,
+                force_open=True,
+                show_preview=True,
+            )
+            return PromptResponse(stop_reason="end_turn")
+
+        if cmd in ("show", "view", "read"):
+            if not self._session.active_source():
+                await self._send_agent_text(
+                    session_id, "No active document loaded. Use `/open <path-or-url>` first."
+                )
+                return PromptResponse(stop_reason="end_turn")
+            flags = {a.lower() for a in args}
+            full = bool(flags & {"full", "all"})
+            rendered = "rendered" in flags
+            detail = self._session.document_detail(include_text=True)
+            content = _format_document_content(
+                detail,
+                rendered=rendered,
+                max_chars=None if full else DEFAULT_SHOW_CHARS,
+            )
+            await self._send_long_agent_text(session_id, content)
             return PromptResponse(stop_reason="end_turn")
 
         if cmd == "docs":
@@ -774,6 +863,7 @@ class SqwakvoxACPAgent:
         domain_id: str,
         *,
         force_open: bool = False,
+        show_preview: bool = False,
     ) -> bool:
         if not force_open and source in self._session.loaded_documents:
             self._session.activate(source)
@@ -782,6 +872,8 @@ class SqwakvoxACPAgent:
                 session_id,
                 f"Activated already-loaded document `{self._session.active_document_name()}`.",
             )
+            if show_preview:
+                await self._send_active_document(session_id, max_chars=OPEN_PREVIEW_CHARS)
             return True
 
         tool_id = f"open-{uuid.uuid4().hex[:8]}"
@@ -814,6 +906,8 @@ class SqwakvoxACPAgent:
         )
         await self._send_tool_done(session_id, tool_id, "completed", summary)
         await self._send_agent_text(session_id, summary)
+        if show_preview:
+            await self._send_active_document(session_id, max_chars=OPEN_PREVIEW_CHARS)
         return True
 
     async def _run_seek_page(
@@ -839,15 +933,19 @@ class SqwakvoxACPAgent:
         page_str = _format_page_range(result.get("page_range") or {})
         msg = f"Showing `{result.get('file_name', '')}` ({page_str or f'page {page}'})."
         await self._send_tool_done(session_id, tool_id, "completed", msg)
-        await self._send_agent_text(session_id, msg)
+        await self._send_active_document(session_id, max_chars=DEFAULT_SHOW_CHARS)
         return PromptResponse(stop_reason="end_turn")
 
     async def _run_load_more(
         self, session_id: str, state: _ACPSessionState, direction: str
     ) -> PromptResponse:
-        if not self._session.active_source():
+        active_source = self._session.active_source()
+        if not active_source:
             await self._send_agent_text(session_id, "No active document loaded.")
             return PromptResponse(stop_reason="end_turn")
+        loaded_before = self._session.loaded_documents.get(active_source)
+        prev_len = len(loaded_before.structured.raw_markdown or "") if loaded_before else 0
+
         tool_id = f"more-{uuid.uuid4().hex[:8]}"
         await self._send_tool_start(
             session_id, tool_id, f"Load more pages ({direction})", kind="read"
@@ -868,8 +966,39 @@ class SqwakvoxACPAgent:
         added = result.get("pages_added", 0)
         msg = f"Loaded {added} page(s) ({direction}); now showing {page_str}."
         await self._send_tool_done(session_id, tool_id, "completed", msg)
+
+        detail = self._session.document_detail(include_text=True)
+        full_md = str(detail.get("markdown") or "")
+        slice_md: str | None = None
+        if added and len(full_md) > prev_len:
+            norm_dir = direction.strip().lower()
+            if norm_dir in ("up", "prev", "previous", "backward", "before"):
+                slice_md = full_md[: len(full_md) - prev_len].strip()
+            else:
+                slice_md = full_md[prev_len:].strip()
+
         await self._send_agent_text(session_id, msg)
+        if slice_md:
+            content = _format_document_content(
+                detail, max_chars=DEFAULT_SHOW_CHARS, body_override=slice_md
+            )
+            await self._send_long_agent_text(session_id, f"\n\n{content}")
         return PromptResponse(stop_reason="end_turn")
+
+    async def _send_active_document(
+        self,
+        session_id: str,
+        *,
+        rendered: bool = False,
+        max_chars: int | None = DEFAULT_SHOW_CHARS,
+    ) -> None:
+        try:
+            detail = self._session.document_detail(include_text=True)
+        except Exception as exc:
+            logger.debug("Could not read active document detail: %s", exc)
+            return
+        content = _format_document_content(detail, rendered=rendered, max_chars=max_chars)
+        await self._send_long_agent_text(session_id, f"\n\n{content}")
 
     async def _run_cross_validate(
         self, session_id: str, state: _ACPSessionState
@@ -1044,6 +1173,22 @@ class SqwakvoxACPAgent:
             session_id,
             AgentMessageChunk(content=TextContentBlock(text=text)),
         )
+
+    async def _send_long_agent_text(self, session_id: str, text: str) -> None:
+        """Stream *text* across newline-aligned chunks for smooth ACP rendering."""
+        pos = 0
+        length = len(text)
+        while pos < length:
+            if length - pos <= STREAM_CHUNK_CHARS:
+                await self._send_agent_text(session_id, text[pos:])
+                break
+            cut = text.rfind("\n", pos, pos + STREAM_CHUNK_CHARS)
+            if cut <= pos:
+                cut = pos + STREAM_CHUNK_CHARS
+            else:
+                cut += 1
+            await self._send_agent_text(session_id, text[pos:cut])
+            pos = cut
 
     async def _send_thought(self, session_id: str, text: str) -> None:
         await self._send_update(

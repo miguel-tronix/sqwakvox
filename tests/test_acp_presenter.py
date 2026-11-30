@@ -236,6 +236,7 @@ async def test_initialize_and_new_session_expose_modes_models_and_commands(
     names = {c.name for c in cmd_updates[0].available_commands}
     expected = {
         "open",
+        "show",
         "docs",
         "switch",
         "close",
@@ -294,7 +295,7 @@ async def test_slash_commands_and_chat_flow(acp_harness: Any, tmp_path: Path) ->
     assert r0.stop_reason == "end_turn"
     assert any("/open" in t for t in client.agent_texts(sid))
 
-    # /open resolves relative paths against cwd and emits ToolCallStart + ToolCallProgress.
+    # /open resolves relative paths against cwd, emits tool updates, and previews content.
     client.updates.clear()
     r1 = await agent.prompt(sid, [TextContentBlock(text="/open q4_report.pdf")])
     assert r1.stop_reason == "end_turn"
@@ -302,6 +303,16 @@ async def test_slash_commands_and_chat_flow(acp_harness: Any, tmp_path: Path) ->
     tool_events = client.tool_updates(sid)
     assert any(isinstance(e, ToolCallStart) for e in tool_events)
     assert any(isinstance(e, ToolCallProgress) and e.status == "completed" for e in tool_events)
+    assert any("# q4_report.pdf pages 1-10" in t for t in client.agent_texts(sid))
+
+    # /show (and /show rendered) prints the active document window.
+    client.updates.clear()
+    await agent.prompt(sid, [TextContentBlock(text="/show")])
+    assert any("# q4_report.pdf pages 1-10" in t for t in client.agent_texts(sid))
+
+    client.updates.clear()
+    await agent.prompt(sid, [TextContentBlock(text="/show rendered")])
+    assert any("```text" in t and "q4_report.pdf" in t for t in client.agent_texts(sid))
 
     # /docs and /status
     client.updates.clear()
@@ -312,14 +323,19 @@ async def test_slash_commands_and_chat_flow(acp_harness: Any, tmp_path: Path) ->
     await agent.prompt(sid, [TextContentBlock(text="/status")])
     assert any("Sqwakvox Session Status" in t for t in client.agent_texts(sid))
 
-    # /page and /more
+    # /page seeks and displays the target page slice content.
     client.updates.clear()
     await agent.prompt(sid, [TextContentBlock(text="/page 15")])
-    assert any("15-24" in t for t in client.agent_texts(sid))
+    page_texts = "".join(client.agent_texts(sid))
+    assert "15-24" in page_texts
+    assert "# q4_report.pdf pages 15-24" in page_texts
 
+    # /more loads and displays the newly fetched slice content.
     client.updates.clear()
     await agent.prompt(sid, [TextContentBlock(text="/more up")])
-    assert any("5-24" in t for t in client.agent_texts(sid))
+    more_texts = "".join(client.agent_texts(sid))
+    assert "5-24" in more_texts
+    assert "# q4_report.pdf pages 5-14" in more_texts
 
     # /validate
     client.updates.clear()
