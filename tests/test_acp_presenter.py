@@ -72,6 +72,7 @@ class _FakePresenter:
     def __init__(self, *, slow_agent: bool = False) -> None:
         self.slow_agent = slow_agent
         self.cancelled: list[str] = []
+        self.last_execute: dict[str, Any] = {}
 
     async def parse_document(
         self,
@@ -121,8 +122,9 @@ class _FakePresenter:
         user_query: str,
         on_progress: Any = None,
         on_complete: Any = None,
-        **_kwargs: Any,
+        **kwargs: Any,
     ) -> Any:
+        self.last_execute = {"user_query": user_query, **kwargs}
         if on_progress is not None:
             on_progress(TaskStatus.STARTED, None)
         if self.slow_agent:
@@ -280,6 +282,61 @@ async def test_set_mode_and_config_option_updates_state(
         await agent.set_session_mode(session_id=sid, mode_id="nonexistent")
     with pytest.raises(RequestError):
         await agent.set_config_option(config_id="unknown", session_id=sid, value="x")
+
+
+@pytest.mark.asyncio
+async def test_model_and_key_slash_commands(acp_harness: Any, tmp_path: Path) -> None:
+    agent, client, session = acp_harness()
+    doc = tmp_path / "notes.md"
+    doc.write_text("# Notes\nhello", encoding="utf-8")
+    created = await agent.new_session(cwd=str(tmp_path))
+    sid = created.session_id
+    await agent.prompt(sid, [TextContentBlock(text="/open notes.md")])
+
+    # `/model` without arguments lists selectable models.
+    client.updates.clear()
+    await agent.prompt(sid, [TextContentBlock(text="/model")])
+    listing = "".join(client.agent_texts(sid))
+    assert "Available Models" in listing
+    assert "openai:gpt-5.5-high" in listing
+
+    # `/model <id>` updates the session picker and config options.
+    client.updates.clear()
+    await agent.prompt(sid, [TextContentBlock(text="/model anthropic:claude-4.6")])
+    config_updates = [
+        u for _sid, u in client.updates if isinstance(u, ConfigOptionUpdate)
+    ]
+    assert config_updates
+    assert any(
+        isinstance(opt, SessionConfigOptionSelect)
+        and opt.id == "model"
+        and opt.current_value == "anthropic:claude-4.6"
+        for opt in config_updates[-1].config_options
+    )
+
+    # `/key <provider> <key>` stores the key without echoing it back.
+    client.updates.clear()
+    await agent.prompt(sid, [TextContentBlock(text="/key anthropic sk-ant-test-secret")])
+    texts = "".join(client.agent_texts(sid))
+    assert "sk-ant-test-secret" not in texts
+    assert "Stored the `anthropic` API key" in texts
+
+    # The next query uses the session model and key.
+    client.updates.clear()
+    await agent.prompt(sid, [TextContentBlock(text="What is inside?")])
+    last = session.presenter.last_execute  # type: ignore[attr-defined]
+    assert last["model_id"] == "anthropic:claude-4.6"
+    assert last["api_key"] == "sk-ant-test-secret"
+
+    # `/key clear [provider]` removes it.
+    client.updates.clear()
+    await agent.prompt(sid, [TextContentBlock(text="/key clear anthropic")])
+    assert "Cleared the `anthropic` API key" in "".join(client.agent_texts(sid))
+
+    # A bare `/key <key>` targets the current model's provider.
+    client.updates.clear()
+    await agent.prompt(sid, [TextContentBlock(text="/key sk-ant-second-key")])
+    assert "Stored the `anthropic` API key" in "".join(client.agent_texts(sid))
 
 
 @pytest.mark.asyncio
