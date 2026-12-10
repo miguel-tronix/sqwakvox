@@ -44,7 +44,8 @@ _TASK_NAMES: dict[str, str] = {
     "execute_agent": "sqwakvox.backend.tasks.execute_agent",
 }
 
-POLL_INTERVAL = 0.5  # seconds
+INITIAL_POLL_INTERVAL = 0.05  # seconds (fast initial probe for cache hits & postprocess)
+POLL_INTERVAL = 0.25  # seconds (steady-state polling ceiling)
 # Absolute ceiling on how long the presenter will poll a single task for,
 # matching the Celery ``task_time_limit`` (1860 s hard kill, see
 # ``backend/celery_app.py``) plus a grace margin.  Override via
@@ -401,6 +402,7 @@ class Presenter:
             poll_timeout if poll_timeout is not None else DEFAULT_POLL_TIMEOUT
         )
         started_notified = False
+        sleep_interval = min(INITIAL_POLL_INTERVAL, POLL_INTERVAL)
         try:
             while True:
                 if celery_app.conf.task_always_eager:
@@ -476,7 +478,8 @@ class Presenter:
                 if on_progress is not None and not started_notified:
                     started_notified = True
                     on_progress(TaskStatus.STARTED, None)
-                await asyncio.sleep(POLL_INTERVAL)
+                await asyncio.sleep(min(sleep_interval, POLL_INTERVAL))
+                sleep_interval = min(POLL_INTERVAL, sleep_interval * 1.5)
 
         except asyncio.CancelledError:
             handle.status = TaskStatus.CANCELLED

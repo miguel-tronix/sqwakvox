@@ -106,6 +106,8 @@ def main() -> None:
         args.loglevel,
         "-Q",
         args.queue,  # only consume the requested queue
+        "-n",
+        f"{args.queue}.{os.getpid()}@%h",
     ]
     if args.beat:
         # Beat scheduler — needed for periodic tasks (future cron-style jobs).
