@@ -225,3 +225,75 @@ def test_site_convert_aborts_on_cancel() -> None:
     )
     doc = convert(_SiteStubController(), "https://docs.example.com/", plan, lambda: True)
     assert doc is None
+
+
+def _write_two_page_digital_pdf(path: Path) -> None:
+    """Build a valid two-page PDF with embedded text streams (no external tools)."""
+    objs = [
+        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+        b"2 0 obj\n<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>\nendobj\n",
+        (
+            b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+            b"/Resources << /Font << /F1 5 0 R >> >> /Contents 6 0 R >>\nendobj\n"
+        ),
+        (
+            b"4 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+            b"/Resources << /Font << /F1 5 0 R >> >> /Contents 7 0 R >>\nendobj\n"
+        ),
+        b"5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
+        (
+            b"6 0 obj\n<< /Length 55 >>\nstream\n"
+            b"BT /F1 14 Tf 72 720 Td (Chapter 1: Fast SWE PDF) Tj ET\n"
+            b"endstream\nendobj\n"
+        ),
+        (
+            b"7 0 obj\n<< /Length 53 >>\nstream\n"
+            b"BT /F1 14 Tf 72 720 Td (Page two code example) Tj ET\n"
+            b"endstream\nendobj\n"
+        ),
+    ]
+    buf = bytearray(b"%PDF-1.4\n")
+    offsets = [0]
+    for obj in objs:
+        offsets.append(len(buf))
+        buf.extend(obj)
+    xref_pos = len(buf)
+    buf.extend(f"xref\n0 {len(offsets)}\n0000000000 65535 f \n".encode("ascii"))
+    for off in offsets[1:]:
+        buf.extend(f"{off:010d} 00000 n \n".encode("ascii"))
+    buf.extend(
+        f"trailer\n<< /Size {len(offsets)} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode(
+            "ascii"
+        )
+    )
+    path.write_bytes(bytes(buf))
+
+
+def test_swe_pdf_convert_uses_fast_text_layer_without_docling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Born-digital SWE PDFs extract page slices directly via pypdfium2."""
+    from sqwakvox.controller import AppController
+
+    monkeypatch.setenv("SQWAKVOX_DOCLING_CACHE_DIR", str(tmp_path / "cache"))
+    pdf_path = tmp_path / "cookbook.pdf"
+    _write_two_page_digital_pdf(pdf_path)
+
+    controller = AppController()
+    plan = build_ingest_plan(str(pdf_path))
+    doc = convert(controller, str(pdf_path), plan, lambda: False, page_range=(1, 1))
+
+    assert doc is not None
+    # Neither OCR nor no-OCR Docling DocumentConverter was instantiated.
+    assert controller._converter is None
+    assert controller._no_ocr_converter is None
+    assert doc.metadata["domain_id"] == "swe"
+    assert doc.metadata["source_type"] == "pdf"
+    assert doc.metadata["fast_pdf"] is True
+    assert doc.metadata["total_pages"] == 2
+    assert doc.metadata["pages_in_batch"] == 1
+    assert doc.metadata["page_range"] == [1, 1]
+    assert "## Page 1" in doc.raw_markdown
+    assert "Chapter 1: Fast SWE PDF" in doc.raw_markdown
+    assert "Page two code example" not in doc.raw_markdown
+

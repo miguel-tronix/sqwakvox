@@ -16,6 +16,7 @@ worker and reassembles multi-part sources itself.
 from __future__ import annotations
 
 import logging
+import os
 import re
 import time
 import urllib.parse
@@ -102,7 +103,20 @@ def convert(
         return _convert_epub(controller, source, is_cancelled)
     if plan.kind == "site":
         return _convert_site(controller, source, plan, is_cancelled)
-    doc = controller.convert_document(source, is_cancelled, domain_id="swe", page_range=page_range)
+    fast_pdf_enabled = os.environ.get("SQWAKVOX_SWE_FAST_PDF", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+        "none",
+    )
+    fast_pdf_fn = getattr(controller, "convert_pdf_text_fast", None)
+    if plan.metadata.get("source_type") == "pdf" and fast_pdf_enabled and callable(fast_pdf_fn):
+        doc = fast_pdf_fn(source, is_cancelled, domain_id="swe", page_range=page_range)
+    else:
+        doc = controller.convert_document(
+            source, is_cancelled, domain_id="swe", page_range=page_range
+        )
     doc = doc if isinstance(doc, StructuredDocument) else None
     if doc is not None:
         doc.metadata.update(plan.metadata)

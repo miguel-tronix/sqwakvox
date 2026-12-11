@@ -206,3 +206,17 @@ def test_docling_slice_cache_hits_and_invalidates_on_change(
     )
     assert doc4 is not None
     assert len(calls) == 3
+
+
+def test_docling_cache_dir_defaults_to_local_home_and_supports_disable_flag(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.delenv("SQWAKVOX_DATA_DIR", raising=False)
+    monkeypatch.delenv("SQWAKVOX_DOCLING_CACHE_DIR", raising=False)
+    monkeypatch.setattr(Path, "home", classmethod(lambda _cls: tmp_path))
+
+    assert storage.docling_cache_dir() == tmp_path / ".sqwakvox" / "cache" / "docling"
+
+    for disabled in ("0", "false", "off", "none"):
+        monkeypatch.setenv("SQWAKVOX_DOCLING_CACHE_DIR", disabled)
+        assert storage.docling_cache_dir() is None

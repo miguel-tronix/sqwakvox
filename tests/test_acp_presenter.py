@@ -15,6 +15,7 @@ from acp.schema import (
     ConfigOptionUpdate,
     CurrentModeUpdate,
     EnvVariable,
+    Implementation,
     McpServerStdio,
     ResourceContentBlock,
     SessionConfigOptionSelect,
@@ -73,6 +74,7 @@ class _FakePresenter:
         self.slow_agent = slow_agent
         self.cancelled: list[str] = []
         self.last_execute: dict[str, Any] = {}
+        self.parse_calls: list[tuple[str, str, tuple[int, int] | None]] = []
 
     async def parse_document(
         self,
@@ -86,6 +88,7 @@ class _FakePresenter:
     ) -> Any:
         if on_progress is not None:
             on_progress(TaskStatus.STARTED, None)
+        self.parse_calls.append((source, domain_id, page_range))
         start, end = page_range if page_range else (1, 10)
         is_pdf = source.lower().endswith(".pdf")
         meta: dict[str, Any] = {"domain_id": domain_id}
@@ -492,3 +495,133 @@ def test_resolve_source_handles_urls_and_file_uris(tmp_path: Path) -> None:
     assert _resolve_source("https://example.com/docs", str(tmp_path)) == "https://example.com/docs"
     assert _resolve_source(sample.as_uri(), str(tmp_path)) == str(sample.resolve())
     assert _resolve_source("my report.pdf", str(tmp_path)) == str(sample.resolve())
+
+
+@pytest.mark.asyncio
+async def test_sqwakoxy_presenter_context_and_resource_link_single_ingest_and_tab_switch(
+    acp_harness: Any, tmp_path: Path
+) -> None:
+    """Sqwakoxy attaches ``[Presenter context]`` + ``ResourceLink`` to every prompt.
+
+    Regression guard:
+    1. ``/open`` must ingest the document only ONCE (not once for the
+       ``ResourceLink`` and a second time for ``/open``) and must keep the
+       session's ``domain_id`` rather than parsing ``[Presenter`` as the domain.
+    2. Re-sending ``/open <path>`` for an already-loaded document in the same
+       domain (Sqwakoxy tab switch) activates in-memory instead of re-running
+       Docling, unless ``--reload`` is passed.
+    3. ``/model``, ``/key``, and ``/close`` ignore trailing ``[Presenter context]``
+       blocks and attached ``ResourceLink`` blocks.
+    """
+    agent, client, session = acp_harness()
+    doc_a = tmp_path / "pyalgo.pdf"
+    doc_b = tmp_path / "notes.md"
+    doc_a.write_bytes(b"%PDF-1.4 dummy")
+    doc_b.write_text("# Notes\nhello", encoding="utf-8")
+
+    await agent.initialize(
+        protocol_version=1,
+        client_info=Implementation(name="sqwakvox-gui", version="0.1.0"),
+    )
+    created = await agent.new_session(cwd=str(tmp_path))
+    sid = created.session_id
+    await agent.set_session_mode(session_id=sid, mode_id="swe")
+
+    presenter_ctx_block = TextContentBlock(
+        text=(
+            f"[Presenter context]\nDocument: {doc_a}\n"
+            "Active page: 1 of 30\n[/Presenter context]\n\n"
+        )
+    )
+    res_link_a = ResourceContentBlock(name="pyalgo.pdf", uri=doc_a.as_uri())
+
+    # 1. /open with Presenter context + ResourceLink -> single parse in 'swe' domain.
+    client.updates.clear()
+    await agent.prompt(
+        sid,
+        [
+            TextContentBlock(text=f'/open "{doc_a}"'),
+            presenter_ctx_block,
+            res_link_a,
+        ],
+    )
+    presenter: _FakePresenter = session.presenter  # type: ignore[assignment]
+    initial_slices = [c for c in presenter.parse_calls if c[2] == (1, 10)]
+    assert initial_slices == [(str(doc_a), "swe", (1, 10))]
+    assert session.domain_of(str(doc_a)) == "swe"
+    open_reply = "".join(client.agent_texts(sid))
+    assert "**(active)**" in open_reply
+    assert "pages 1-10/30" in open_reply
+    # GUI document-canvas client suppresses redundant markdown body dump on /open.
+    assert "# pyalgo.pdf pages 1-10" not in open_reply
+
+    # 2. Open second doc, then switch back via /open <doc_a> (Sqwakoxy tab switch).
+    await agent.prompt(sid, [TextContentBlock(text=f'/open "{doc_b}"')])
+    assert session.active_document_name() == "notes.md"
+    parses_before_switch = len(presenter.parse_calls)
+
+    client.updates.clear()
+    await agent.prompt(
+        sid,
+        [TextContentBlock(text=f'/open "{doc_a}"'), presenter_ctx_block, res_link_a],
+    )
+    assert session.active_document_name() == "pyalgo.pdf"
+    assert len(presenter.parse_calls) == parses_before_switch
+    assert "**(active)**" in "".join(client.agent_texts(sid))
+
+    # Explicit --reload still forces a fresh parse.
+    await agent.prompt(sid, [TextContentBlock(text=f'/open "{doc_b}" --reload')])
+    assert len(presenter.parse_calls) == parses_before_switch + 1
+
+    # 3. /model and /key succeed even with trailing [Presenter context] + ResourceLink.
+    client.updates.clear()
+    await agent.prompt(
+        sid,
+        [
+            TextContentBlock(text="/model anthropic:claude-4.6"),
+            presenter_ctx_block,
+            res_link_a,
+        ],
+    )
+    assert "Model set to `anthropic:claude-4.6`" in "".join(client.agent_texts(sid))
+
+    client.updates.clear()
+    await agent.prompt(
+        sid,
+        [
+            TextContentBlock(text="/key anthropic sk-ant-gui-secret"),
+            presenter_ctx_block,
+            res_link_a,
+        ],
+    )
+    assert "Stored the `anthropic` API key" in "".join(client.agent_texts(sid))
+
+    # 4. Chat prompt keeps primary attachment active in multi-doc mode without
+    #    spamming 'Activated already-loaded' and forwards [Presenter context].
+    res_link_b = ResourceContentBlock(name="notes.md", uri=doc_b.as_uri())
+    await agent.prompt(sid, [TextContentBlock(text=f'/open "{doc_a}"')])
+    client.updates.clear()
+    await agent.prompt(
+        sid,
+        [
+            presenter_ctx_block,
+            TextContentBlock(text="Explain chapter 1"),
+            res_link_a,
+            res_link_b,
+        ],
+    )
+    assert session.active_document_name() == "pyalgo.pdf"
+    chat_out = "".join(client.agent_texts(sid))
+    assert "Activated already-loaded" not in chat_out
+    assert "Answered:" in chat_out
+    assert "[Presenter context]" in presenter.last_execute["user_query"]
+
+    # 5. /close includes updated Open Documents summary for GUI tab sync.
+    client.updates.clear()
+    await agent.prompt(
+        sid,
+        [TextContentBlock(text="/close"), presenter_ctx_block, res_link_a],
+    )
+    close_out = "".join(client.agent_texts(sid))
+    assert "Closed" in close_out
+    assert "### Open Documents" in close_out

@@ -468,6 +468,39 @@ def test_ask_remember_false_keeps_per_call_credentials(session: DocSession) -> N
     assert session.model_id == original_model
 
 
+def test_ask_reuses_postprocess_until_page_window_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SQWAKVOX_MANAGED_WORKERS", "0")
+    postprocess_calls = 0
+
+    class CountingPostprocessPresenter(FakePresenter):
+        async def postprocess_document(self, *args: Any, **kwargs: Any) -> _Handle:
+            nonlocal postprocess_calls
+            postprocess_calls += 1
+            return await super().postprocess_document(*args, **kwargs)
+
+    pdf = tmp_path / "paged.pdf"
+    pdf.write_bytes(b"%PDF-1.4\n")
+    sess = DocSession(presenter=CountingPostprocessPresenter(), chat_log_dir=tmp_path)
+    try:
+        sess.open_document_and_wait(str(pdf))
+        assert postprocess_calls == 1
+
+        # Consecutive questions on the same loaded window reuse cached postprocess data.
+        sess.ask_and_wait("q1", "openai:gpt-5.5-high", "k" * 20)
+        sess.ask_and_wait("q2", "openai:gpt-5.5-high", "k" * 20)
+        assert postprocess_calls == 1
+        assert sess.presenter.queries[-1]["data_store"] == {"Revenue": "100"}
+
+        # Advancing the PDF window marks postprocess dirty for the next question.
+        sess.load_more_and_wait(str(pdf))
+        sess.ask_and_wait("q3", "openai:gpt-5.5-high", "k" * 20)
+        assert postprocess_calls == 2
+    finally:
+        sess.close()
+
+
 def test_ask_without_a_document_raises(session: DocSession) -> None:
     with pytest.raises(ValueError):
         session.ask("hello")

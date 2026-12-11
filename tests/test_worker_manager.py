@@ -180,3 +180,13 @@ def test_cloud_run_streams_worker_logs_to_stderr(
     kwargs = mock_popen.call_args.kwargs
     assert kwargs["stdout"] is sys.stderr
     assert kwargs["stderr"] is sys.stderr
+
+
+def test_default_worker_concurrency_scales_down_on_low_core_hosts() -> None:
+    from sqwakvox.worker_manager import _default_worker_concurrency
+
+    assert _default_worker_concurrency(1) == 1
+    assert _default_worker_concurrency(2) == 1
+    assert _default_worker_concurrency(4) == 1
+    assert _default_worker_concurrency(8) == 2
+
