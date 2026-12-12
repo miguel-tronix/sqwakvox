@@ -168,6 +168,14 @@ MAX_AGENT_RECURSION_LIMIT = 20
 # Hard wall-clock timeout for the entire agent run.
 AGENT_RUN_TIMEOUT_SECONDS = 180.0
 
+# Reflection / completeness-check configuration
+MAX_REFLECTION_ATTEMPTS = 2
+# If the same tool is called with the same args this many times consecutively,
+# the agent is thrashing — force a synthesis instead of burning more steps.
+THRASH_MAX_REPEATS = 3
+# Responses shorter than this are treated as possibly truncated.
+MIN_RESPONSE_CHARS = 80
+
 
 def _default_templates() -> tuple[Any, Any]:
     """Default domain templates via the domain registry (financial fallback)."""
@@ -220,6 +228,99 @@ def _get_redis_checkpointer() -> Any | None:
                     backup_dir,
                 )
     return _redis_checkpointer
+
+
+REFLECTION_PROMPT = """You are reviewing an answer produced by a research agent that has access to tools.
+
+Below is the conversation history (including tool calls and tool results), followed by the agent's current answer.
+
+Task: Decide whether the user's original question has been fully answered using the available tool results.
+
+Instructions:
+- If the answer is complete and well-supported by the tool results, respond with exactly: ANSWER_COMPLETE
+- If the answer is incomplete, missing information, or unsupported, respond with exactly: MISSING:<one short sentence describing what is still missing or what needs to be verified>
+- Be concise. Do not answer the question yourself; only judge completeness.
+
+--- Conversation history ---
+{history}
+
+--- Current answer ---
+{response}"""
+
+
+def _format_message_history(messages: list[Any]) -> str:
+    """Format a list of LangChain messages into a readable transcript for reflection."""
+    lines: list[str] = []
+    for m in messages:
+        role = getattr(m, "type", getattr(m, "role", "unknown"))
+        content = getattr(m, "content", "")
+        if isinstance(content, list):
+            content = " ".join(str(c) for c in content)
+        tool_calls = getattr(m, "tool_calls", None)
+        if tool_calls:
+            tc_summary = ", ".join(
+                f"{tc.get('name', '?')}({tc.get('args', {})})" for tc in tool_calls
+            )
+            lines.append(f"[{role}] tool_calls: {tc_summary}")
+        elif content:
+            lines.append(f"[{role}] {content}")
+    return "\n".join(lines)
+
+
+def _detect_tool_thrashing(messages: list[Any], max_repeats: int = THRASH_MAX_REPEATS) -> bool:
+    """Return True if the same tool+args call repeats consecutively more than max_repeats times."""
+    from langchain_core.messages import AIMessage
+
+    calls: list[tuple[str, str]] = []
+    for m in messages:
+        if isinstance(m, AIMessage) and m.tool_calls:
+            for tc in m.tool_calls:
+                name = tc.get("name") if isinstance(tc, dict) else getattr(tc, "name", None)
+                args = tc.get("args") if isinstance(tc, dict) else getattr(tc, "args", None)
+                args_str = json.dumps(args, sort_keys=True) if args is not None else ""
+                calls.append((str(name), args_str))
+
+    consecutive = 1
+    for i in range(1, len(calls)):
+        if calls[i] == calls[i - 1]:
+            consecutive += 1
+            if consecutive > max_repeats:
+                return True
+        else:
+            consecutive = 1
+    return False
+
+
+async def _reflect_on_completeness(
+    model_id: str,
+    api_key: str,
+    messages: list[Any],
+    response: str,
+) -> str:
+    """Ask the model whether the current answer is complete.
+
+    Returns ``ANSWER_COMPLETE`` or ``MISSING:<gap description>``.
+    """
+    model = build_chat_model(model_id, api_key)
+    history = _format_message_history(messages)
+    prompt = REFLECTION_PROMPT.format(history=history, response=response)
+    try:
+        result = await model.ainvoke([HumanMessage(content=prompt)])
+        verdict = (result.content or "").strip()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Reflection call failed (%s); assuming answer is complete.", exc)
+        return "ANSWER_COMPLETE"
+
+    if verdict.startswith("MISSING:"):
+        return verdict
+    if "ANSWER_COMPLETE" in verdict:
+        return "ANSWER_COMPLETE"
+    return "MISSING:the model could not confirm the answer is complete"
+
+
+def _is_short_or_truncated(response: str) -> bool:
+    """Heuristic: response looks truncated or suspiciously short."""
+    return len(response) < MIN_RESPONSE_CHARS or "need more steps" in response.lower()
 
 
 class AnyAgentOrchestrator:
@@ -289,6 +390,8 @@ class AnyAgentOrchestrator:
         mcp_servers: list[MCPParams] | None = None,
         thread_id: str | None = None,
         domain_id: str = "financial",
+        max_agent_steps: int | None = None,
+        max_reflection_attempts: int = MAX_REFLECTION_ATTEMPTS,
     ) -> str:
         from sqwakvox.domains import get_domain
 
@@ -324,6 +427,8 @@ class AnyAgentOrchestrator:
                     mcp_servers=mcp_servers or [],
                     thread_id=thread_id,
                     checkpointer=checkpointer,
+                    max_agent_steps=max_agent_steps,
+                    max_reflection_attempts=max_reflection_attempts,
                 )
             )
 
@@ -337,6 +442,8 @@ class AnyAgentOrchestrator:
         mcp_servers: list[MCPParams],
         thread_id: str | None,
         checkpointer: Any | None,
+        max_agent_steps: int | None = None,
+        max_reflection_attempts: int = MAX_REFLECTION_ATTEMPTS,
     ) -> str:
         """Connect to MCP servers, run the ReAct agent, and tear everything down.
 
@@ -366,6 +473,8 @@ class AnyAgentOrchestrator:
                         mcp_server_count=len(mcp_servers),
                         thread_id=thread_id,
                         checkpointer=checkpointer,
+                        max_agent_steps=max_agent_steps,
+                        max_reflection_attempts=max_reflection_attempts,
                     )
             except MCPConnectionError as exc:
                 if attempt >= MAX_MCP_STARTUP_ATTEMPTS:
@@ -399,6 +508,8 @@ class AnyAgentOrchestrator:
         mcp_server_count: int,
         thread_id: str | None,
         checkpointer: Any | None,
+        max_agent_steps: int | None = None,
+        max_reflection_attempts: int = MAX_REFLECTION_ATTEMPTS,
     ) -> str:
         """Run the agent, or degrade to a direct call if no tools survived."""
         if not tools:
@@ -422,6 +533,8 @@ class AnyAgentOrchestrator:
             tools=tools,
             thread_id=thread_id,
             checkpointer=checkpointer,
+            max_agent_steps=max_agent_steps,
+            max_reflection_attempts=max_reflection_attempts,
         )
 
     @classmethod
@@ -434,13 +547,28 @@ class AnyAgentOrchestrator:
         tools: list[BaseTool],
         thread_id: str | None,
         checkpointer: Any | None,
+        max_agent_steps: int | None = None,
+        max_reflection_attempts: int = MAX_REFLECTION_ATTEMPTS,
     ) -> str:
-        """Run the ReAct agent over *tools* and extract the final answer."""
+        """Run the ReAct agent over *tools* and extract the final answer.
+
+        Adds on top of the base ReAct loop:
+        * adaptive recursion limit (scales with tool count unless overridden)
+        * stuck-loop (thrash) detection on repeated tool calls
+        * reflection loop: re-runs the agent if the answer looks incomplete
+        * auto-retry on truncated/short responses
+        """
         agent = create_react_agent(
             model=build_chat_model(model_id, api_key),
             tools=tools,
             prompt=instructions,
             checkpointer=checkpointer,
+        )
+
+        # Adaptive recursion limit: more tools = more potential reasoning steps.
+        tool_count = len(tools)
+        recursion_limit = max_agent_steps or min(
+            MAX_AGENT_RECURSION_LIMIT, max(10, 5 + 2 * tool_count)
         )
 
         start_time = time.monotonic()
@@ -449,11 +577,10 @@ class AnyAgentOrchestrator:
             {"model_id": model_id, "mcp_servers_count": len(tools)},
         ) as span:
             try:
-                run_config: dict[str, Any] = {
-                    "recursion_limit": MAX_AGENT_RECURSION_LIMIT,
-                }
+                run_config: dict[str, Any] = {"recursion_limit": recursion_limit}
                 if thread_id:
                     run_config["configurable"] = {"thread_id": thread_id}
+
                 result = await asyncio.wait_for(
                     agent.ainvoke(
                         {"messages": [HumanMessage(content=prompt)]},
@@ -482,29 +609,95 @@ class AnyAgentOrchestrator:
             if not messages:
                 raise ValueError("Agent run returned no messages.")
 
+            thrashing = _detect_tool_thrashing(messages)
+
             # Unwrap the final message so structured/chart payloads don't leak
             # Python object reprs into the user-facing response.
             response = _extract_response(messages[-1])
             span.set_attribute("response_len", len(response))
             span.set_attribute("elapsed_sec", time.monotonic() - start_time)
             span.set_attribute("messages_count", len(messages))
+            span.set_attribute("thrashing_detected", thrashing)
             logger.info(
-                "Agent execution complete - response: %d chars, elapsed: %.1fs, messages: %d",
+                "Agent execution complete - response: %d chars, elapsed: %.1fs, messages: %d, thrashing: %s",
                 len(response),
                 time.monotonic() - start_time,
                 len(messages),
+                thrashing,
             )
             logger.debug("Agent response body:\n%s", response)
-            if "need more steps" in response.lower() or len(response) < 80:
-                logger.warning(
-                    "Agent returned a short/truncated response (%d chars). "
-                    "This usually means the recursion limit (%d) was hit "
-                    "before the model finished. The model may be looping "
-                    "on tool calls. Response: %s",
-                    len(response),
-                    MAX_AGENT_RECURSION_LIMIT,
-                    response[:200],
+
+            # --- Reflection loop: keep going until the answer is complete ---
+            reflection_attempts_used = 0
+            for attempt in range(max_reflection_attempts):
+                reflection_attempts_used = attempt + 1
+
+                if _is_short_or_truncated(response) or thrashing:
+                    needs_more = True
+                    gap: str | None = None
+                else:
+                    verdict = await _reflect_on_completeness(
+                        model_id=model_id,
+                        api_key=api_key,
+                        messages=messages,
+                        response=response,
+                    )
+                    if verdict == "ANSWER_COMPLETE":
+                        break
+                    needs_more = True
+                    gap = verdict[len("MISSING:"):].strip() if verdict.startswith("MISSING:") else ""
+
+                if not needs_more:
+                    break
+
+                # Build a reminder that tells the agent what's still missing.
+                if thrashing:
+                    gap = (
+                        "You appear to be calling the same tool repeatedly without "
+                        "making progress. Stop calling tools and synthesize the best "
+                        "answer you can from the results you already have."
+                    )
+                elif not gap:
+                    gap = (
+                        "Your previous answer was incomplete. "
+                        "Please continue using tools to gather missing information, "
+                        "then give the final answer."
+                    )
+
+                reminder = HumanMessage(
+                    content=(
+                        f"Your previous answer was incomplete. {gap}\n"
+                        "Continue using available tools as needed, then provide the final answer."
+                    )
                 )
+
+                # With a checkpointer, LangGraph preserves history across invocations
+                # for the same thread_id, so we only need to send the new reminder.
+                # Without a checkpointer we must resend the full history.
+                if thread_id and checkpointer is not None:
+                    invoke_input = {"messages": [reminder]}
+                else:
+                    invoke_input = {"messages": list(messages) + [reminder]}
+
+                result = await asyncio.wait_for(
+                    agent.ainvoke(
+                        invoke_input,
+                        config=cast("Any", run_config),
+                    ),
+                    timeout=AGENT_RUN_TIMEOUT_SECONDS,
+                )
+                messages = result.get("messages", [])
+                response = _extract_response(messages[-1] if messages else "")
+                thrashing = _detect_tool_thrashing(messages)
+
+            span.set_attribute("final_response_len", len(response))
+            span.set_attribute("reflection_attempts_used", reflection_attempts_used)
+            logger.info(
+                "Agent execution complete after reflection - response: %d chars, messages: %d, reflection_attempts: %d",
+                len(response),
+                len(messages),
+                reflection_attempts_used,
+            )
             return response
 
     @classmethod

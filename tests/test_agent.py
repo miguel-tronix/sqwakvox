@@ -429,6 +429,7 @@ async def test_invoke_agent_extracts_final_message() -> None:
             tools=[_fake_tool("calculator")],
             thread_id="thread-1",
             checkpointer=None,
+            max_reflection_attempts=0,
         )
 
     assert res == "The final answer"
@@ -440,7 +441,8 @@ async def test_invoke_agent_extracts_final_message() -> None:
     sent = _input[0]["messages"][0]
     assert isinstance(sent, HumanMessage)
     assert sent.content == "the question"
-    assert config_kwargs["config"]["recursion_limit"] == MAX_AGENT_RECURSION_LIMIT
+    # 1 tool -> adaptive limit = min(20, max(10, 5 + 2*1)) = 10
+    assert config_kwargs["config"]["recursion_limit"] == 10
     assert config_kwargs["config"]["configurable"] == {"thread_id": "thread-1"}
 
 
@@ -529,3 +531,225 @@ def test_redis_checkpointer_sanitizes_non_packable_aimessage() -> None:
     assert loaded_msg.content == "Chart result"
     assert loaded_msg.response_metadata["raw_client"] == "<UnpackableObj>"
     assert loaded_msg.additional_kwargs["extra"] == "<UnpackableObj>"
+
+
+# --- thrash detection ---
+
+from langchain_core.messages import AIMessage as _AIMessage
+
+
+def _fake_ai_message(content: str, tool_calls: list[dict] | None = None) -> _AIMessage:
+    return _AIMessage(content=content, tool_calls=tool_calls or [])
+
+
+def test_detect_tool_thrashing_repeated_calls() -> None:
+    from sqwakvox.agent import _detect_tool_thrashing
+
+    calls = [
+        {"id": "c1", "name": "calculator", "args": {"expression": "1+1"}},
+        {"id": "c2", "name": "calculator", "args": {"expression": "1+1"}},
+        {"id": "c3", "name": "calculator", "args": {"expression": "1+1"}},
+        {"id": "c4", "name": "calculator", "args": {"expression": "1+1"}},
+    ]
+    msgs = [_fake_ai_message("thinking", tool_calls=calls)]
+    assert _detect_tool_thrashing(msgs, max_repeats=3) is True
+
+
+def test_detect_tool_thrashing_no_repeats() -> None:
+    from sqwakvox.agent import _detect_tool_thrashing
+
+    calls = [
+        {"id": "c1", "name": "calculator", "args": {"expression": "1+1"}},
+        {"id": "c2", "name": "retriever", "args": {"query": "revenue"}},
+        {"id": "c3", "name": "calculator", "args": {"expression": "2+2"}},
+    ]
+    msgs = [_fake_ai_message("thinking", tool_calls=calls)]
+    assert _detect_tool_thrashing(msgs, max_repeats=3) is False
+
+
+def test_detect_tool_thrashing_empty() -> None:
+    from sqwakvox.agent import _detect_tool_thrashing
+
+    assert _detect_tool_thrashing([_AIMessage(content="just text")]) is False
+
+
+# --- reflection loop ---
+
+
+class _ReflectionModel:
+    """Fake reflection model that returns queued verdicts."""
+
+    def __init__(self, verdicts: list[str]) -> None:
+        self._verdicts = list(verdicts)
+        self.calls = 0
+
+    async def ainvoke(self, messages: list[Any], **_kwargs: Any) -> _AIMessage:
+        verdict = self._verdicts[self.calls] if self.calls < len(self._verdicts) else "ANSWER_COMPLETE"
+        self.calls += 1
+        return _AIMessage(content=verdict)
+
+
+class _FakeAgent:
+    """Fake ReAct agent whose ainvoke returns queued results."""
+
+    def __init__(self, results: list[dict[str, list[_AIMessage]]]) -> None:
+        self._results = list(results)
+        self.calls = 0
+        self.received_inputs: list[dict[str, list[_AIMessage]]] = []
+        self.received_configs: list[Any] = []
+
+    async def ainvoke(
+        self, input: dict[str, list[_AIMessage]], config: Any = None
+    ) -> dict[str, list[_AIMessage]]:
+        self.received_inputs.append(input)
+        self.received_configs.append(config)
+        result = self._results[min(self.calls, len(self._results) - 1)]
+        self.calls += 1
+        return result
+
+
+@pytest.mark.asyncio
+async def test_invoke_agent_short_response_triggers_reinvoke() -> None:
+    """A short/truncated first answer causes a re-invoke with a reminder."""
+    fake_agent = _FakeAgent(
+        results=[
+            {"messages": [_AIMessage(content="Short")]},
+            {
+                "messages": [
+                    _AIMessage(
+                        content="Complete answer after retry with more detail and analysis. "
+                        "Revenue was $50M, up 12% YoY, driven by strong Q4 performance "
+                        "across all three business segments."
+                    )
+                ]
+            },
+        ]
+    )
+
+    with patch("sqwakvox.agent.create_react_agent", return_value=fake_agent):
+        res = await AnyAgentOrchestrator._invoke_agent(
+            model_id="openai:gpt-5.5-high",
+            api_key="k",
+            instructions=None,
+            prompt="the question",
+            tools=[_fake_tool("calculator")],
+            thread_id=None,
+            checkpointer=None,
+            max_reflection_attempts=2,
+        )
+
+    assert res == "Complete answer after retry with more detail and analysis. Revenue was $50M, up 12% YoY, driven by strong Q4 performance across all three business segments."
+    assert fake_agent.calls == 2
+
+
+@pytest.mark.asyncio
+async def test_invoke_agent_reflection_missing_then_complete() -> None:
+    """Reflection says MISSING, agent re-runs, then reflection says COMPLETE."""
+    long_incomplete = "The revenue figure is " + "x" * 100  # > 80 chars, triggers reflection
+    fake_agent = _FakeAgent(
+        results=[
+            {"messages": [_AIMessage(content=long_incomplete)]},
+            {
+                "messages": [
+                    _AIMessage(
+                        content="The revenue is $50M, up 12% YoY. This was driven by "
+                        "strong Q4 performance across all three business segments, "
+                        "with operating margins expanding by 200 basis points."
+                    )
+                ]
+            },
+        ]
+    )
+    reflection_model = _ReflectionModel(
+        verdicts=["MISSING:need to confirm the YoY percentage", "ANSWER_COMPLETE"]
+    )
+
+    with (
+        patch("sqwakvox.agent.create_react_agent", return_value=fake_agent),
+        patch("sqwakvox.agent.build_chat_model", return_value=reflection_model),
+    ):
+        res = await AnyAgentOrchestrator._invoke_agent(
+            model_id="openai:gpt-5.5-high",
+            api_key="k",
+            instructions=None,
+            prompt="the question",
+            tools=[_fake_tool("calculator")],
+            thread_id=None,
+            checkpointer=None,
+            max_reflection_attempts=2,
+        )
+
+    assert res == "The revenue is $50M, up 12% YoY. This was driven by strong Q4 performance across all three business segments, with operating margins expanding by 200 basis points."
+    assert fake_agent.calls == 2
+    assert reflection_model.calls == 2
+
+
+@pytest.mark.asyncio
+async def test_invoke_agent_reflection_complete_first_try() -> None:
+    """Reflection says ANSWER_COMPLETE immediately; no re-invoke."""
+    long_complete = "The answer is fully supported: revenue is $50M. " + "y" * 50
+    fake_agent = _FakeAgent(
+        results=[{"messages": [_AIMessage(content=long_complete)]}]
+    )
+    reflection_model = _ReflectionModel(verdicts=["ANSWER_COMPLETE"])
+
+    with (
+        patch("sqwakvox.agent.create_react_agent", return_value=fake_agent),
+        patch("sqwakvox.agent.build_chat_model", return_value=reflection_model),
+    ):
+        res = await AnyAgentOrchestrator._invoke_agent(
+            model_id="openai:gpt-5.5-high",
+            api_key="k",
+            instructions=None,
+            prompt="the question",
+            tools=[_fake_tool("calculator")],
+            thread_id=None,
+            checkpointer=None,
+            max_reflection_attempts=2,
+        )
+
+    assert res == long_complete
+    assert fake_agent.calls == 1
+    assert reflection_model.calls == 1
+
+
+# --- adaptive recursion limit ---
+
+
+@pytest.mark.asyncio
+async def test_invoke_agent_adaptive_recursion_limit() -> None:
+    """Recursion limit scales with tool count unless overridden."""
+    fake_agent = _FakeAgent(results=[{"messages": [_AIMessage(content="ok")]}])
+
+    with patch("sqwakvox.agent.create_react_agent", return_value=fake_agent):
+        # 3 tools -> min(20, max(10, 5 + 2*3)) = min(20, 11) = 11
+        await AnyAgentOrchestrator._invoke_agent(
+            model_id="openai:gpt-5.5-high",
+            api_key="k",
+            instructions=None,
+            prompt="p",
+            tools=[_fake_tool("t1"), _fake_tool("t2"), _fake_tool("t3")],
+            thread_id=None,
+            checkpointer=None,
+            max_reflection_attempts=0,
+        )
+        assert fake_agent.calls == 1
+        assert fake_agent.received_configs[0]["recursion_limit"] == 11
+
+        # Override is respected
+        fake_agent.calls = 0
+        fake_agent.received_inputs = []
+        fake_agent.received_configs = []
+        await AnyAgentOrchestrator._invoke_agent(
+            model_id="openai:gpt-5.5-high",
+            api_key="k",
+            instructions=None,
+            prompt="p",
+            tools=[_fake_tool("t1"), _fake_tool("t2"), _fake_tool("t3")],
+            thread_id=None,
+            checkpointer=None,
+            max_agent_steps=7,
+            max_reflection_attempts=0,
+        )
+        assert fake_agent.calls == 1
+        assert fake_agent.received_configs[0]["recursion_limit"] == 7
