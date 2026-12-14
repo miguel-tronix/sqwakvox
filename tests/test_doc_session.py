@@ -734,3 +734,30 @@ def test_set_session_replaces_the_default(tmp_path: Path, monkeypatch: pytest.Mo
         replacement.close()
         if original is not replacement:
             original.close()
+
+
+def test_load_mcp_servers_preserves_venv_symlink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Relative .venv/bin/python commands must not be dereferenced to system Python."""
+    venv_bin = tmp_path / ".venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    target = tmp_path / "system_python"
+    target.write_text("#!/bin/sh\n", encoding="utf-8")
+    venv_python = venv_bin / "python"
+    venv_python.symlink_to(target)
+
+    mcp_cfg = tmp_path / "mcp_servers.json"
+    mcp_cfg.write_text(
+        '{"mcpServers": {"skills": {"command": ".venv/bin/python", "args": ["-m", "sqwakvox.mcp_skills_server"], "domains": ["swe"]}}}',
+        encoding="utf-8",
+    )
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("SQWAKVOX_MANAGED_WORKERS", "0")
+    sess = DocSession(presenter=FakePresenter(), chat_log_dir=tmp_path)
+    try:
+        configs = dict((name, cfg) for name, cfg, _domains in sess.mcp_configs)
+        assert configs["skills"].command == str(venv_python)
+    finally:
+        sess.close()
