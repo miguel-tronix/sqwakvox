@@ -48,9 +48,7 @@ def test_convert_document_passes_page_range() -> None:
     fake = _FakeConverter()
     controller.converter = fake
 
-    doc = controller.convert_document(
-        "doc.pdf", lambda: False, domain_id="swe", page_range=(1, 10)
-    )
+    doc = controller.convert_document("doc.pdf", lambda: False, domain_id="swe", page_range=(1, 10))
     assert doc is not None
     assert fake.calls[0][1].get("page_range") == (1, 10)
     assert doc.metadata["page_range"] == [1, 10]
@@ -89,9 +87,7 @@ def test_presenter_parse_document_forwards_page_range() -> None:
         presenter = Presenter()
         import asyncio
 
-        asyncio.run(
-            presenter.parse_document("doc.pdf", domain_id="swe", page_range=(11, 20))
-        )
+        asyncio.run(presenter.parse_document("doc.pdf", domain_id="swe", page_range=(11, 20)))
     finally:
         Presenter.submit_task = original
 

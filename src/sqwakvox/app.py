@@ -1466,9 +1466,7 @@ class SqwakvoxApp(App[None]):
         end_page = loaded.window_start - 1
         start_page = max(1, end_page - batch_size + 1)
 
-        batch = await self._acquire_slice(
-            source, loaded, start_page, end_page=end_page
-        )
+        batch = await self._acquire_slice(source, loaded, start_page, end_page=end_page)
         if batch is None or not (batch.raw_markdown or "").strip():
             return
 
@@ -1531,9 +1529,7 @@ class SqwakvoxApp(App[None]):
         loaded.batch_cache.clear()
         loaded.paging_complete = False
 
-        batch = await self._acquire_slice(
-            source, loaded, page, end_page=page + window - 1
-        )
+        batch = await self._acquire_slice(source, loaded, page, end_page=page + window - 1)
         if batch is None:
             self.write_chat_message(
                 f"[bold red]Could not load page {page}.[/bold red]",
@@ -1597,9 +1593,7 @@ class SqwakvoxApp(App[None]):
                 persist=False,
             )
             return
-        self.run_worker(
-            self._seek_page(source, page), name=f"seek_{source}_{page}"
-        )
+        self.run_worker(self._seek_page(source, page), name=f"seek_{source}_{page}")
 
     def _on_parse_failure(self, error_message: str) -> None:
         # Note: is_parsing is cleared by _finish_parse once *all* in-flight

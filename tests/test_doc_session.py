@@ -221,9 +221,7 @@ def test_document_detail_without_a_document_raises(session: DocSession) -> None:
 # --------------------------------------------------------------------- paging
 
 
-def test_paged_pdf_exposes_page_info_and_loads_more(
-    session: DocSession, tmp_path: Path
-) -> None:
+def test_paged_pdf_exposes_page_info_and_loads_more(session: DocSession, tmp_path: Path) -> None:
     # Only a real local .pdf is sliced page by page (see DocSession._open_document).
     pdf = tmp_path / "big.pdf"
     pdf.write_bytes(b"%PDF-1.4\n")
@@ -658,9 +656,7 @@ def test_failed_parse_marks_job_event_as_failure(session: DocSession) -> None:
     assert "SIGKILL" in (job_events[-1]["error"] or "")
 
 
-def test_paged_pdf_prefetches_only_one_slice_ahead(
-    session: DocSession, tmp_path: Path
-) -> None:
+def test_paged_pdf_prefetches_only_one_slice_ahead(session: DocSession, tmp_path: Path) -> None:
     """Opening a paged PDF must prefetch only one slice ahead, not the whole book."""
     pdf = tmp_path / "book.pdf"
     pdf.write_bytes(b"%PDF-1.4\n")
@@ -749,7 +745,8 @@ def test_load_mcp_servers_preserves_venv_symlink(
 
     mcp_cfg = tmp_path / "mcp_servers.json"
     mcp_cfg.write_text(
-        '{"mcpServers": {"skills": {"command": ".venv/bin/python", "args": ["-m", "sqwakvox.mcp_skills_server"], "domains": ["swe"]}}}',
+        '{"mcpServers": {"skills": {"command": ".venv/bin/python", '
+        '"args": ["-m", "sqwakvox.mcp_skills_server"], "domains": ["swe"]}}}',
         encoding="utf-8",
     )
 
@@ -757,7 +754,7 @@ def test_load_mcp_servers_preserves_venv_symlink(
     monkeypatch.setenv("SQWAKVOX_MANAGED_WORKERS", "0")
     sess = DocSession(presenter=FakePresenter(), chat_log_dir=tmp_path)
     try:
-        configs = dict((name, cfg) for name, cfg, _domains in sess.mcp_configs)
+        configs = {name: cfg for name, cfg, _domains in sess.mcp_configs}
         assert configs["skills"].command == str(venv_python)
     finally:
         sess.close()

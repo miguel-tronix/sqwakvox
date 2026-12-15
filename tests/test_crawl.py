@@ -53,7 +53,7 @@ _ROOT_PAGE = """
 
 _INSTALL_PAGE = '<html><body><a href="/usage">Usage again</a><a href="/deep">Deep</a></body></html>'
 _USAGE_PAGE = '<html><body><a href="/install">Back</a></body></html>'
-_DEEP_PAGE = '<html><body>leaf</body></html>'
+_DEEP_PAGE = "<html><body>leaf</body></html>"
 
 
 def _fetcher(pages: dict[str, str]):

@@ -40,9 +40,7 @@ def test_managed_workers_enabled_by_default(monkeypatch: pytest.MonkeyPatch) -> 
 
 
 @pytest.mark.parametrize("value", ["0", "false", "no", "False"])
-def test_managed_workers_disabled_via_env(
-    monkeypatch: pytest.MonkeyPatch, value: str
-) -> None:
+def test_managed_workers_disabled_via_env(monkeypatch: pytest.MonkeyPatch, value: str) -> None:
     monkeypatch.setenv(DISABLE_ENV, value)
     assert managed_workers_enabled() is False
 
@@ -126,9 +124,7 @@ def test_ensure_docling_worker_is_singleton(mock_popen: MagicMock, manager: Work
 
 
 @patch("sqwakvox.worker_manager.subprocess.Popen")
-def test_stop_all_terminates_running_workers(
-    mock_popen: MagicMock, manager: WorkerManager
-) -> None:
+def test_stop_all_terminates_running_workers(mock_popen: MagicMock, manager: WorkerManager) -> None:
     procs = [_fake_proc(), _fake_proc()]
     mock_popen.side_effect = procs
 
@@ -189,4 +185,3 @@ def test_default_worker_concurrency_scales_down_on_low_core_hosts() -> None:
     assert _default_worker_concurrency(2) == 1
     assert _default_worker_concurrency(4) == 1
     assert _default_worker_concurrency(8) == 2
-

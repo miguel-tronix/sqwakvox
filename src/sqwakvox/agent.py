@@ -230,15 +230,21 @@ def _get_redis_checkpointer() -> Any | None:
     return _redis_checkpointer
 
 
-REFLECTION_PROMPT = """You are reviewing an answer produced by a research agent that has access to tools.
+REFLECTION_PROMPT = """You are reviewing an answer produced by a research agent
+that has access to tools.
 
-Below is the conversation history (including tool calls and tool results), followed by the agent's current answer.
+Below is the conversation history (including tool calls and tool results),
+followed by the agent's current answer.
 
-Task: Decide whether the user's original question has been fully answered using the available tool results.
+Task: Decide whether the user's original question has been fully answered
+using the available tool results.
 
 Instructions:
-- If the answer is complete and well-supported by the tool results, respond with exactly: ANSWER_COMPLETE
-- If the answer is incomplete, missing information, or unsupported, respond with exactly: MISSING:<one short sentence describing what is still missing or what needs to be verified>
+- If the answer is complete and well-supported by the tool results, respond
+  with exactly: ANSWER_COMPLETE
+- If the answer is incomplete, missing information, or unsupported, respond
+  with exactly: MISSING:<one short sentence describing what is still missing
+  or what needs to be verified>
 - Be concise. Do not answer the question yourself; only judge completeness.
 
 --- Conversation history ---
@@ -306,8 +312,11 @@ async def _reflect_on_completeness(
     prompt = REFLECTION_PROMPT.format(history=history, response=response)
     try:
         result = await model.ainvoke([HumanMessage(content=prompt)])
-        verdict = (result.content or "").strip()
-    except Exception as exc:  # noqa: BLE001
+        content = result.content
+        if isinstance(content, list):
+            content = " ".join(str(c) for c in content)
+        verdict = (content or "").strip()
+    except Exception as exc:
         logger.warning("Reflection call failed (%s); assuming answer is complete.", exc)
         return "ANSWER_COMPLETE"
 
@@ -619,7 +628,8 @@ class AnyAgentOrchestrator:
             span.set_attribute("messages_count", len(messages))
             span.set_attribute("thrashing_detected", thrashing)
             logger.info(
-                "Agent execution complete - response: %d chars, elapsed: %.1fs, messages: %d, thrashing: %s",
+                "Agent execution complete - response: %d chars, elapsed: %.1fs, "
+                "messages: %d, thrashing: %s",
                 len(response),
                 time.monotonic() - start_time,
                 len(messages),
@@ -645,7 +655,9 @@ class AnyAgentOrchestrator:
                     if verdict == "ANSWER_COMPLETE":
                         break
                     needs_more = True
-                    gap = verdict[len("MISSING:"):].strip() if verdict.startswith("MISSING:") else ""
+                    gap = (
+                        verdict[len("MISSING:") :].strip() if verdict.startswith("MISSING:") else ""
+                    )
 
                 if not needs_more:
                     break
@@ -677,7 +689,7 @@ class AnyAgentOrchestrator:
                 if thread_id and checkpointer is not None:
                     invoke_input = {"messages": [reminder]}
                 else:
-                    invoke_input = {"messages": list(messages) + [reminder]}
+                    invoke_input = {"messages": [*list(messages), reminder]}
 
                 result = await asyncio.wait_for(
                     agent.ainvoke(
@@ -693,7 +705,8 @@ class AnyAgentOrchestrator:
             span.set_attribute("final_response_len", len(response))
             span.set_attribute("reflection_attempts_used", reflection_attempts_used)
             logger.info(
-                "Agent execution complete after reflection - response: %d chars, messages: %d, reflection_attempts: %d",
+                "Agent execution complete after reflection - response: %d chars, "
+                "messages: %d, reflection_attempts: %d",
                 len(response),
                 len(messages),
                 reflection_attempts_used,

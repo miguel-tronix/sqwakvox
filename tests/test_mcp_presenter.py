@@ -218,20 +218,14 @@ async def test_ask_without_a_document_reports_the_error(client: Any) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("session")
-async def test_ask_rate_limit_is_reported(
-    client: Any, monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def test_ask_rate_limit_is_reported(client: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("SQWAKVOX_MCP_QUERY_RPM", "1")
     # The limiter is process-wide; start this test with an empty window.
     mcp_presenter._limiter._calls.clear()
     await _call(client, "sqwakvox_presenter_open_document_sync", source="/tmp/report.pdf")
-    first = await _call(
-        client, "sqwakvox_presenter_ask", query="one", api_key="k" * 20
-    )
+    first = await _call(client, "sqwakvox_presenter_ask", query="one", api_key="k" * 20)
     assert first["ok"] is True
-    second = await _call(
-        client, "sqwakvox_presenter_ask", query="two", api_key="k" * 20
-    )
+    second = await _call(client, "sqwakvox_presenter_ask", query="two", api_key="k" * 20)
     assert second["ok"] is False
     assert "Rate limit" in second["error"]
 
@@ -311,9 +305,7 @@ def test_http_transport_requires_opt_in(monkeypatch: pytest.MonkeyPatch) -> None
     monkeypatch.delenv("SQWAKVOX_MCP_ALLOW_HTTP", raising=False)
     args = SimpleNamespace(transport="http", host="127.0.0.1", port=8765)
     with pytest.raises(SystemExit):
-        mcp_presenter.run_with_http_guard(
-            mcp_presenter.mcp, args, server_name="presenter"
-        )
+        mcp_presenter.run_with_http_guard(mcp_presenter.mcp, args, server_name="presenter")
 
     monkeypatch.setenv("SQWAKVOX_MCP_ALLOW_HTTP", "1")
     monkeypatch.setenv("SQWAKVOX_MCP_HTTP_TOKEN", "tok")

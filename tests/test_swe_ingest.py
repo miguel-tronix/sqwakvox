@@ -23,7 +23,7 @@ def _write_minimal_epub(path: Path) -> None:
         '<?xml version="1.0"?>'
         '<package xmlns="http://www.idpf.org/2007/opf" unique-identifier="id" version="3.0">'
         '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">'
-        "<dc:title>Test Book</dc:title><dc:identifier id=\"id\">test</dc:identifier>"
+        '<dc:title>Test Book</dc:title><dc:identifier id="id">test</dc:identifier>'
         "</metadata>"
         "<manifest>"
         '<item id="c1" href="chapter1.xhtml" media-type="application/xhtml+xml"/>'
@@ -296,4 +296,3 @@ def test_swe_pdf_convert_uses_fast_text_layer_without_docling(
     assert "## Page 1" in doc.raw_markdown
     assert "Chapter 1: Fast SWE PDF" in doc.raw_markdown
     assert "Page two code example" not in doc.raw_markdown
-

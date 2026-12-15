@@ -330,9 +330,7 @@ def _format_docs(docs: list[dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
-def _format_status(
-    snapshot: dict[str, Any], domain_id: str, state: _ACPSessionState
-) -> str:
+def _format_status(snapshot: dict[str, Any], domain_id: str, state: _ACPSessionState) -> str:
     active = snapshot.get("active_document_name") or "(none)"
     docs = snapshot.get("documents") or []
     jobs = snapshot.get("jobs") or []
@@ -718,8 +716,7 @@ class SqwakvoxACPAgent:
                 value=str(m["model_id"]),
                 name=str(m["friendly_name"]),
                 description=(
-                    f"{m['env_var']} "
-                    f"({_key_status(_provider_of(str(m['model_id'])), state)})"
+                    f"{m['env_var']} ({_key_status(_provider_of(str(m['model_id'])), state)})"
                 ),
             )
             for m in self._session.list_models()
@@ -940,9 +937,7 @@ class SqwakvoxACPAgent:
             target = self._resolve_doc_target(args[0]) if args else self._session.active_source()
             if target and self._session.close_document(target):
                 docs_summary = _format_docs(self._session.documents())
-                await self._send_agent_text(
-                    session_id, f"Closed `{target}`.\n\n{docs_summary}"
-                )
+                await self._send_agent_text(session_id, f"Closed `{target}`.\n\n{docs_summary}")
             else:
                 await self._send_agent_text(session_id, "No matching open document to close.")
             return PromptResponse(stop_reason="end_turn")
@@ -1030,9 +1025,7 @@ class SqwakvoxACPAgent:
                 model_id = str(model["model_id"])
                 marker = " **(current)**" if model_id == current else ""
                 status = _key_status(_provider_of(model_id), state)
-                lines.append(
-                    f"- `{model_id}` — {model['friendly_name']} ({status}){marker}"
-                )
+                lines.append(f"- `{model_id}` — {model['friendly_name']} ({status}){marker}")
             lines += [
                 "",
                 "Switch with `/model <provider:model>`. Add a key with "
@@ -1074,8 +1067,7 @@ class SqwakvoxACPAgent:
             env_var = _known_providers().get(provider, "")
             suffix = (
                 f" No `{provider}` API key is set; add one with "
-                f"`/key {provider} <api-key>`"
-                + (f" or set `{env_var}`." if env_var else ".")
+                f"`/key {provider} <api-key>`" + (f" or set `{env_var}`." if env_var else ".")
             )
         await self._send_agent_text(session_id, f"Model set to `{target}`.{suffix}")
         return PromptResponse(stop_reason="end_turn")
@@ -1199,9 +1191,8 @@ class SqwakvoxACPAgent:
             if not quiet_if_loaded:
                 active_name = self._session.active_document_name()
                 page_str = _format_page_range(self._session.page_info(source))
-                msg = (
-                    f"Activated already-loaded **(active)** document `{active_name}`"
-                    + (f", {page_str}" if page_str else ".")
+                msg = f"Activated already-loaded **(active)** document `{active_name}`" + (
+                    f", {page_str}" if page_str else "."
                 )
                 await self._send_agent_text(session_id, msg)
             if show_preview:
@@ -1232,8 +1223,7 @@ class SqwakvoxACPAgent:
         summary = (
             f"Loaded **(active)** `{file_name}` (`{domain_id}`): "
             f"{result.get('table_count', 0)} table(s), "
-            f"{result.get('char_count', 0)} chars"
-            + (f", {page_str}" if page_str else ".")
+            f"{result.get('char_count', 0)} chars" + (f", {page_str}" if page_str else ".")
         )
         await self._send_tool_done(session_id, tool_id, "completed", summary)
         await self._send_agent_text(session_id, summary)
@@ -1346,9 +1336,7 @@ class SqwakvoxACPAgent:
         content = _format_document_content(detail, rendered=rendered, max_chars=max_chars)
         await self._send_long_agent_text(session_id, f"\n\n{content}")
 
-    async def _run_cross_validate(
-        self, session_id: str, state: _ACPSessionState
-    ) -> PromptResponse:
+    async def _run_cross_validate(self, session_id: str, state: _ACPSessionState) -> PromptResponse:
         if not self._session.active_source():
             await self._send_agent_text(session_id, "No active document loaded.")
             return PromptResponse(stop_reason="end_turn")

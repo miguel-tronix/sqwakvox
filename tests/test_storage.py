@@ -176,17 +176,13 @@ def test_docling_slice_cache_hits_and_invalidates_on_change(
     controller._no_ocr_converter = _FakeConverter()
 
     # 1. First conversion populates cache.
-    doc1 = controller.convert_document(
-        str(pdf), lambda: False, domain_id="swe", page_range=(1, 10)
-    )
+    doc1 = controller.convert_document(str(pdf), lambda: False, domain_id="swe", page_range=(1, 10))
     assert doc1 is not None
     assert doc1.raw_markdown == "# parsed (1, 10)"
     assert len(calls) == 1
 
     # 2. Second conversion of same file + slice hits cache without calling Docling.
-    doc2 = controller.convert_document(
-        str(pdf), lambda: False, domain_id="swe", page_range=(1, 10)
-    )
+    doc2 = controller.convert_document(str(pdf), lambda: False, domain_id="swe", page_range=(1, 10))
     assert doc2 is not None
     assert doc2.raw_markdown == "# parsed (1, 10)"
     assert len(calls) == 1
@@ -201,9 +197,7 @@ def test_docling_slice_cache_hits_and_invalidates_on_change(
 
     # 4. Modified file content invalidates cache automatically.
     pdf.write_bytes(b"%PDF-1.4 version 2 (updated)")
-    doc4 = controller.convert_document(
-        str(pdf), lambda: False, domain_id="swe", page_range=(1, 10)
-    )
+    doc4 = controller.convert_document(str(pdf), lambda: False, domain_id="swe", page_range=(1, 10))
     assert doc4 is not None
     assert len(calls) == 3
 

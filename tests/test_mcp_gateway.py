@@ -88,10 +88,9 @@ class TestMcpGateway:
             "math_discrepancies": [],
         }
 
-        with (
-            patch("sqwakvox.mcp_gateway.celery_app.send_task", return_value=mock_async_result)
-            as mock_send
-        ):
+        with patch(
+            "sqwakvox.mcp_gateway.celery_app.send_task", return_value=mock_async_result
+        ) as mock_send:
             result = mcp_gateway.sqwakvox_query("What was net income?")
             assert "The net income for 2025 was $45 million." in result
             mock_send.assert_called_once()

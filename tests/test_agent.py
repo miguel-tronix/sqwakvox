@@ -10,7 +10,6 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.tools import StructuredTool
 
 from sqwakvox.agent import (
-    MAX_AGENT_RECURSION_LIMIT,
     MAX_MCP_STARTUP_ATTEMPTS,
     AnyAgentOrchestrator,
     _extract_response,
@@ -535,11 +534,9 @@ def test_redis_checkpointer_sanitizes_non_packable_aimessage() -> None:
 
 # --- thrash detection ---
 
-from langchain_core.messages import AIMessage as _AIMessage
 
-
-def _fake_ai_message(content: str, tool_calls: list[dict] | None = None) -> _AIMessage:
-    return _AIMessage(content=content, tool_calls=tool_calls or [])
+def _fake_ai_message(content: str, tool_calls: list[dict] | None = None) -> AIMessage:
+    return AIMessage(content=content, tool_calls=tool_calls or [])
 
 
 def test_detect_tool_thrashing_repeated_calls() -> None:
@@ -570,7 +567,7 @@ def test_detect_tool_thrashing_no_repeats() -> None:
 def test_detect_tool_thrashing_empty() -> None:
     from sqwakvox.agent import _detect_tool_thrashing
 
-    assert _detect_tool_thrashing([_AIMessage(content="just text")]) is False
+    assert _detect_tool_thrashing([AIMessage(content="just text")]) is False
 
 
 # --- reflection loop ---
@@ -583,25 +580,27 @@ class _ReflectionModel:
         self._verdicts = list(verdicts)
         self.calls = 0
 
-    async def ainvoke(self, messages: list[Any], **_kwargs: Any) -> _AIMessage:
-        verdict = self._verdicts[self.calls] if self.calls < len(self._verdicts) else "ANSWER_COMPLETE"
+    async def ainvoke(self, messages: list[Any], **_kwargs: Any) -> AIMessage:
+        verdict = (
+            self._verdicts[self.calls] if self.calls < len(self._verdicts) else "ANSWER_COMPLETE"
+        )
         self.calls += 1
-        return _AIMessage(content=verdict)
+        return AIMessage(content=verdict)
 
 
 class _FakeAgent:
     """Fake ReAct agent whose ainvoke returns queued results."""
 
-    def __init__(self, results: list[dict[str, list[_AIMessage]]]) -> None:
+    def __init__(self, results: list[dict[str, list[AIMessage]]]) -> None:
         self._results = list(results)
         self.calls = 0
-        self.received_inputs: list[dict[str, list[_AIMessage]]] = []
+        self.received_inputs: list[dict[str, list[AIMessage]]] = []
         self.received_configs: list[Any] = []
 
     async def ainvoke(
-        self, input: dict[str, list[_AIMessage]], config: Any = None
-    ) -> dict[str, list[_AIMessage]]:
-        self.received_inputs.append(input)
+        self, input_: dict[str, list[AIMessage]], config: Any = None
+    ) -> dict[str, list[AIMessage]]:
+        self.received_inputs.append(input_)
         self.received_configs.append(config)
         result = self._results[min(self.calls, len(self._results) - 1)]
         self.calls += 1
@@ -613,10 +612,10 @@ async def test_invoke_agent_short_response_triggers_reinvoke() -> None:
     """A short/truncated first answer causes a re-invoke with a reminder."""
     fake_agent = _FakeAgent(
         results=[
-            {"messages": [_AIMessage(content="Short")]},
+            {"messages": [AIMessage(content="Short")]},
             {
                 "messages": [
-                    _AIMessage(
+                    AIMessage(
                         content="Complete answer after retry with more detail and analysis. "
                         "Revenue was $50M, up 12% YoY, driven by strong Q4 performance "
                         "across all three business segments."
@@ -638,7 +637,11 @@ async def test_invoke_agent_short_response_triggers_reinvoke() -> None:
             max_reflection_attempts=2,
         )
 
-    assert res == "Complete answer after retry with more detail and analysis. Revenue was $50M, up 12% YoY, driven by strong Q4 performance across all three business segments."
+    assert res == (
+        "Complete answer after retry with more detail and analysis. "
+        "Revenue was $50M, up 12% YoY, driven by strong Q4 performance "
+        "across all three business segments."
+    )
     assert fake_agent.calls == 2
 
 
@@ -648,10 +651,10 @@ async def test_invoke_agent_reflection_missing_then_complete() -> None:
     long_incomplete = "The revenue figure is " + "x" * 100  # > 80 chars, triggers reflection
     fake_agent = _FakeAgent(
         results=[
-            {"messages": [_AIMessage(content=long_incomplete)]},
+            {"messages": [AIMessage(content=long_incomplete)]},
             {
                 "messages": [
-                    _AIMessage(
+                    AIMessage(
                         content="The revenue is $50M, up 12% YoY. This was driven by "
                         "strong Q4 performance across all three business segments, "
                         "with operating margins expanding by 200 basis points."
@@ -679,7 +682,11 @@ async def test_invoke_agent_reflection_missing_then_complete() -> None:
             max_reflection_attempts=2,
         )
 
-    assert res == "The revenue is $50M, up 12% YoY. This was driven by strong Q4 performance across all three business segments, with operating margins expanding by 200 basis points."
+    assert res == (
+        "The revenue is $50M, up 12% YoY. This was driven by strong Q4 "
+        "performance across all three business segments, with operating "
+        "margins expanding by 200 basis points."
+    )
     assert fake_agent.calls == 2
     assert reflection_model.calls == 2
 
@@ -688,9 +695,7 @@ async def test_invoke_agent_reflection_missing_then_complete() -> None:
 async def test_invoke_agent_reflection_complete_first_try() -> None:
     """Reflection says ANSWER_COMPLETE immediately; no re-invoke."""
     long_complete = "The answer is fully supported: revenue is $50M. " + "y" * 50
-    fake_agent = _FakeAgent(
-        results=[{"messages": [_AIMessage(content=long_complete)]}]
-    )
+    fake_agent = _FakeAgent(results=[{"messages": [AIMessage(content=long_complete)]}])
     reflection_model = _ReflectionModel(verdicts=["ANSWER_COMPLETE"])
 
     with (
@@ -719,7 +724,7 @@ async def test_invoke_agent_reflection_complete_first_try() -> None:
 @pytest.mark.asyncio
 async def test_invoke_agent_adaptive_recursion_limit() -> None:
     """Recursion limit scales with tool count unless overridden."""
-    fake_agent = _FakeAgent(results=[{"messages": [_AIMessage(content="ok")]}])
+    fake_agent = _FakeAgent(results=[{"messages": [AIMessage(content="ok")]}])
 
     with patch("sqwakvox.agent.create_react_agent", return_value=fake_agent):
         # 3 tools -> min(20, max(10, 5 + 2*3)) = min(20, 11) = 11
