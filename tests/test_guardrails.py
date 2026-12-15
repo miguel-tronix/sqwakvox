@@ -57,24 +57,24 @@ def test_verify_column_sum_apples_to_apples() -> None:
     val_100_dollars = FinancialValue(100.0, unit="$")
     val_150_dollars = FinancialValue(150.0, unit="$")
     val_250_dollars = FinancialValue(250.0, unit="$")
-    assert FinancialRuleEngine.verify_column_sum(
-        [val_100_dollars, val_150_dollars], val_250_dollars
-    ) is True
+    assert (
+        FinancialRuleEngine.verify_column_sum([val_100_dollars, val_150_dollars], val_250_dollars)
+        is True
+    )
 
     # Percents only
     val_10_pct = FinancialValue(0.10, unit="%")
     val_20_pct = FinancialValue(0.20, unit="%")
     val_30_pct = FinancialValue(0.30, unit="%")
-    assert FinancialRuleEngine.verify_column_sum(
-        [val_10_pct, val_20_pct], val_30_pct
-    ) is True
+    assert FinancialRuleEngine.verify_column_sum([val_10_pct, val_20_pct], val_30_pct) is True
 
     # Mixed units: $100 + 5% = $105 -> must fail because % and $ are mixed
     val_5_pct = FinancialValue(0.05, unit="%")
     val_105_dollars = FinancialValue(105.0, unit="$")
-    assert FinancialRuleEngine.verify_column_sum(
-        [val_100_dollars, val_5_pct], val_105_dollars
-    ) is False
+    assert (
+        FinancialRuleEngine.verify_column_sum([val_100_dollars, val_5_pct], val_105_dollars)
+        is False
+    )
 
 
 def test_cross_check_text_assertions_unit_awareness() -> None:
@@ -152,9 +152,11 @@ def test_any_guardrail_validator_prefers_local_cache_when_present(monkeypatch) -
     monkeypatch.setattr(AnyGuardrailValidator, "_guardrail_instance", None)
     monkeypatch.setattr(
         "huggingface_hub.snapshot_download",
-        lambda repo_id, local_files_only=False: "/app/.cache/huggingface/injecguard"
-        if repo_id == "leolee99/InjecGuard" and local_files_only
-        else (_ for _ in ()).throw(AssertionError("unexpected call")),
+        lambda repo_id, local_files_only=False: (
+            "/app/.cache/huggingface/injecguard"
+            if repo_id == "leolee99/InjecGuard" and local_files_only
+            else (_ for _ in ()).throw(AssertionError("unexpected call"))
+        ),
     )
     monkeypatch.setattr("any_guardrail.providers.huggingface.HuggingFaceProvider", FakeProvider)
     monkeypatch.setattr("any_guardrail.AnyGuardrail.create", fake_create)

@@ -227,9 +227,7 @@ async def test_initialize_and_new_session_expose_modes_models_and_commands(
     assert {m.id for m in created.modes.available_modes} >= {"financial", "swe"}
     assert created.config_options is not None
     by_id = {
-        opt.id: opt
-        for opt in created.config_options
-        if isinstance(opt, SessionConfigOptionSelect)
+        opt.id: opt for opt in created.config_options if isinstance(opt, SessionConfigOptionSelect)
     }
     assert by_id["mode"].category == "mode"
     assert by_id["model"].category == "model"
@@ -257,9 +255,7 @@ async def test_initialize_and_new_session_expose_modes_models_and_commands(
 
 
 @pytest.mark.asyncio
-async def test_set_mode_and_config_option_updates_state(
-    acp_harness: Any, tmp_path: Path
-) -> None:
+async def test_set_mode_and_config_option_updates_state(acp_harness: Any, tmp_path: Path) -> None:
     agent, client, session = acp_harness()
     created = await agent.new_session(cwd=str(tmp_path))
     sid = created.session_id
@@ -306,9 +302,7 @@ async def test_model_and_key_slash_commands(acp_harness: Any, tmp_path: Path) ->
     # `/model <id>` updates the session picker and config options.
     client.updates.clear()
     await agent.prompt(sid, [TextContentBlock(text="/model anthropic:claude-4.6")])
-    config_updates = [
-        u for _sid, u in client.updates if isinstance(u, ConfigOptionUpdate)
-    ]
+    config_updates = [u for _sid, u in client.updates if isinstance(u, ConfigOptionUpdate)]
     assert config_updates
     assert any(
         isinstance(opt, SessionConfigOptionSelect)
@@ -458,9 +452,7 @@ async def test_cancel_stops_inflight_prompt(acp_harness: Any, tmp_path: Path) ->
     sid = created.session_id
     await agent.prompt(sid, [TextContentBlock(text="/open slow.md")])
 
-    prompt_task = asyncio.create_task(
-        agent.prompt(sid, [TextContentBlock(text="Take your time")])
-    )
+    prompt_task = asyncio.create_task(agent.prompt(sid, [TextContentBlock(text="Take your time")]))
     await asyncio.sleep(0.05)
     await agent.cancel(sid)
     resp = await asyncio.wait_for(prompt_task, timeout=2.0)

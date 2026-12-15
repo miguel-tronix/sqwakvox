@@ -43,6 +43,50 @@
         "MCPD_ADDR": "http://127.0.0.1:8090"
       },
       "client_session_timeout_seconds": 300
+    },
+    "filesystem": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "@modelcontextprotocol/server-filesystem",
+        "./skills",
+        "./exports"
+      ],
+      "client_session_timeout_seconds": 300
+    },
+    "git": {
+      "command": "uvx",
+      "args": [
+        "mcp-server-git",
+        "--repository",
+        "."
+      ],
+      "client_session_timeout_seconds": 300,
+      "domains": [
+        "swe"
+      ]
+    },
+    "memory": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "@modelcontextprotocol/server-memory"
+      ],
+      "env": {
+        "MEMORY_FILE_PATH": "./sqwakvox_memory.jsonl"
+      },
+      "client_session_timeout_seconds": 300
+    },
+    "context7": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "@upstash/context7-mcp"
+      ],
+      "client_session_timeout_seconds": 300,
+      "domains": [
+        "swe"
+      ]
     }
   }
 }

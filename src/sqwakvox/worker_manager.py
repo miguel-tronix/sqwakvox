@@ -47,6 +47,7 @@ DISABLE_ENV = "SQWAKVOX_MANAGED_WORKERS"
 #: worker consumes this queue on behalf of every open document tab.
 DOCLING_QUEUE = "sqwakvox.docling"
 
+
 def _default_worker_concurrency(cpu_count: int | None = None) -> int:
     """Right-size worker concurrency for low-core / memory-constrained hosts.
 

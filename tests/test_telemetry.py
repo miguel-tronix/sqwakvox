@@ -464,18 +464,12 @@ def test_filtering_span_processor_drops_fastmcp_and_polling_noise_but_keeps_erro
     # Dropped noise: FastMCP internal spans and successful polling presenter calls.
     proc.on_end(_mk("tools/list", scope="fastmcp"))
     proc.on_end(_mk("tools/call sqwakvox_presenter_events", scope="fastmcp"))
-    proc.on_end(
-        _mk("sqwakvox.mcp.presenter", attrs={"tool": "sqwakvox_presenter_events"})
-    )
-    proc.on_end(
-        _mk("sqwakvox.mcp.presenter", attrs={"tool": "sqwakvox_presenter_status"})
-    )
+    proc.on_end(_mk("sqwakvox.mcp.presenter", attrs={"tool": "sqwakvox_presenter_events"}))
+    proc.on_end(_mk("sqwakvox.mcp.presenter", attrs={"tool": "sqwakvox_presenter_status"}))
 
     # Kept signal: real work AND any ERROR spans (even from fastmcp or polling).
     proc.on_end(_mk("sqwakvox.document.convert"))
-    proc.on_end(
-        _mk("sqwakvox.mcp.presenter", attrs={"tool": "sqwakvox_presenter_seek_page"})
-    )
+    proc.on_end(_mk("sqwakvox.mcp.presenter", attrs={"tool": "sqwakvox_presenter_seek_page"}))
     proc.on_end(_mk("tools/call broken", scope="fastmcp", status=StatusCode.ERROR))
     proc.on_end(
         _mk(

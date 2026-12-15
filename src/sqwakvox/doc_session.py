@@ -387,10 +387,13 @@ class DocSession:
                     if not Path(raw_cmd).is_absolute() and ("/" in raw_cmd or "\\" in raw_cmd):
                         cwd_cand = Path(raw_cmd)
                         cfg_cand = config_dir / raw_cmd
+                        # Use os.path.abspath (not Path.resolve) so virtualenv
+                        # symlinks like .venv/bin/python -> /usr/bin/python3.12
+                        # are preserved and Python still finds pyvenv.cfg.
                         if cwd_cand.exists():
-                            resolved_cmd = str(cwd_cand.resolve())
+                            resolved_cmd = os.path.abspath(cwd_cand)  # noqa: PTH100
                         elif cfg_cand.exists():
-                            resolved_cmd = str(cfg_cand.resolve())
+                            resolved_cmd = os.path.abspath(cfg_cand)  # noqa: PTH100
                         elif Path(raw_cmd).name.startswith("python"):
                             resolved_cmd = sys.executable
                     env = srv.get("env")
@@ -1464,9 +1467,7 @@ class DocSession:
         *,
         remember: bool = True,
     ) -> dict[str, Any]:
-        return self.wait_job(
-            self.ask(query, model_id, api_key, source, remember=remember).job_id
-        )
+        return self.wait_job(self.ask(query, model_id, api_key, source, remember=remember).job_id)
 
     async def _ask(
         self,

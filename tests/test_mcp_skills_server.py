@@ -48,9 +48,7 @@ def test_invalid_skill_reports_error(_env: None) -> None:
     assert result.startswith("Error:")
 
 
-def test_read_only_mode_blocks_mutations(
-    _env: None, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_read_only_mode_blocks_mutations(_env: None, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("SQWAKVOX_MCP_READ_ONLY", "1")
     created = skills_mcp.create_skill("ro-skill", "desc", "body")
     assert created.startswith("Error: read-only")
