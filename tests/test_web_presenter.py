@@ -96,9 +96,7 @@ def test_seek_page_returns_the_requested_window(client: Any, tmp_path: Path) -> 
     assert payload["page_range"]["end_page"] == 21
     assert payload["page_range"]["has_previous"] is True
 
-    prev = _call(
-        client, "sqwakvox_presenter_load_more", source=str(pdf), direction="up"
-    )
+    prev = _call(client, "sqwakvox_presenter_load_more", source=str(pdf), direction="up")
     assert prev["ok"] is True
     assert prev["page_range"]["start_page"] == 2
     assert prev["page_range"]["end_page"] == 21
@@ -112,12 +110,13 @@ def test_unknown_tool_is_reported_not_raised(client: Any) -> None:
 
 def test_malformed_call_bodies_are_rejected(client: Any) -> None:
     assert client.post("/api/call", json={"arguments": {}}).status_code == 400
+    assert client.post("/api/call", json={"tool": "t", "arguments": "oops"}).status_code == 400
     assert (
-        client.post("/api/call", json={"tool": "t", "arguments": "oops"}).status_code == 400
+        client.post(
+            "/api/call", content="not json", headers={"Content-Type": "application/json"}
+        ).status_code
+        == 400
     )
-    assert client.post(
-        "/api/call", content="not json", headers={"Content-Type": "application/json"}
-    ).status_code == 400
 
 
 # ------------------------------------------------------------------ security
@@ -168,7 +167,6 @@ def test_upload_without_file_fails(client: Any) -> None:
     assert client.post("/api/upload", data={"other": "value"}).status_code == 400
 
 
-
 def test_non_local_hosts_are_refused(session: DocSession) -> None:
     presenter = WebPresenter(session=session, allow_remote=False)
     with TestClient(presenter.app) as client:
@@ -187,7 +185,6 @@ def test_lifespan_closes_session() -> None:
     with TestClient(presenter.app):
         assert not test_session._closed
     assert test_session._closed
-
 
 
 # --------------------------------------------------------------------- events

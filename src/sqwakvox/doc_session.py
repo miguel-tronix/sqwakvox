@@ -31,6 +31,7 @@ import json
 import logging
 import os
 import re
+import sys
 import threading
 import time
 import uuid
@@ -208,11 +209,13 @@ class DocSession:
         chat_log_dir: Path | None = None,
         pdf_batch_size: int = PDF_BATCH_SIZE,
         owns_presenter: bool | None = None,
+        prefetch_next_slice: bool = True,
     ) -> None:
         self.presenter = presenter if presenter is not None else Presenter()
         self._owns_presenter = owns_presenter if owns_presenter is not None else presenter is None
         self.worker_manager = worker_manager if worker_manager is not None else WorkerManager()
         self.pdf_batch_size = pdf_batch_size
+        self.prefetch_next_slice = prefetch_next_slice
 
         # --- document registry (one "tab" per source) ---
         self.loaded_documents: dict[str, LoadedDocument] = {}
@@ -220,6 +223,7 @@ class DocSession:
         self._active_source: str | None = None
         self._doc_domains: dict[str, str] = {}
         self._doc_queues: dict[str, str] = {}
+        self._postprocessed_sources: set[str] = set()
         self.doc_context: str = ""
 
         # --- chat ---
@@ -342,6 +346,7 @@ class DocSession:
             Path("mcp_servers.json"),
             Path.home() / ".sqwakvox" / "mcp_servers.json",
             Path.home() / ".config" / "sqwakvox" / "mcp_servers.json",
+            Path(__file__).resolve().parents[2] / "mcp_servers.json",
         ]
         for path in paths:
             if not path.exists():
@@ -353,6 +358,7 @@ class DocSession:
                 logger.error("Error loading MCP servers from %s: %s", path, exc)
                 continue
 
+            config_dir = path.resolve().parent
             servers = config.get("mcpServers", config)
             if not isinstance(servers, dict):
                 continue
@@ -376,11 +382,25 @@ class DocSession:
                             client_session_timeout_seconds=timeout_seconds,
                         )
                 elif "command" in srv:
+                    raw_cmd = str(srv["command"])
+                    resolved_cmd = raw_cmd
+                    if not Path(raw_cmd).is_absolute() and ("/" in raw_cmd or "\\" in raw_cmd):
+                        cwd_cand = Path(raw_cmd)
+                        cfg_cand = config_dir / raw_cmd
+                        # Use os.path.abspath (not Path.resolve) so virtualenv
+                        # symlinks like .venv/bin/python -> /usr/bin/python3.12
+                        # are preserved and Python still finds pyvenv.cfg.
+                        if cwd_cand.exists():
+                            resolved_cmd = os.path.abspath(cwd_cand)  # noqa: PTH100
+                        elif cfg_cand.exists():
+                            resolved_cmd = os.path.abspath(cfg_cand)  # noqa: PTH100
+                        elif Path(raw_cmd).name.startswith("python"):
+                            resolved_cmd = sys.executable
                     env = srv.get("env")
                     if env:
                         env = {str(k): str(v) for k, v in env.items()}
                     mcp_opt = MCPStdio(
-                        command=srv["command"],
+                        command=resolved_cmd,
                         args=srv.get("args", []),
                         env=env,
                         tools=srv.get("tools", None),
@@ -435,6 +455,20 @@ class DocSession:
         if not managed_workers_enabled():
             return None
         return DOCLING_QUEUE
+
+    def prewarm_workers(self) -> None:
+        """Eagerly start the shared Docling worker and first tab worker in the background.
+
+        Eliminates the ~20-30s Python/Celery/Docling cold-start penalty on the
+        first user ``/open`` request in presenters such as ``sqwakvox-acp``.
+        """
+        if self._closed or not managed_workers_enabled():
+            return
+        try:
+            self.worker_manager.ensure_docling_worker()
+            self.worker_manager.ensure_worker("sqwakvox.doc0")
+        except Exception as exc:
+            logger.debug("Worker pre-warm skipped: %s", exc)
 
     def queue_of(self, source: str | None) -> str | None:
         if not source:
@@ -580,7 +614,11 @@ class DocSession:
         }
 
     def document_detail(
-        self, source: str | None = None, *, include_text: bool = True
+        self,
+        source: str | None = None,
+        *,
+        include_text: bool = True,
+        include_rendered: bool = True,
     ) -> dict[str, Any]:
         """Full view model for one document: metadata, tables, rendered text."""
         source = source or self._active_source
@@ -599,7 +637,8 @@ class DocSession:
             "active": loaded.source == self._active_source,
         }
         if include_text:
-            detail["rendered"] = render_document_text(doc, loaded.domain_id)
+            if include_rendered:
+                detail["rendered"] = render_document_text(doc, loaded.domain_id)
             detail["markdown"] = doc.raw_markdown
         return detail
 
@@ -862,6 +901,7 @@ class DocSession:
 
         # --- domain post-parse (data store / TOC+index / retrieval) ---
         payload: dict[str, Any] = {}
+        postprocessed = False
         try:
             pp = await self.presenter.postprocess_document(
                 domain_id=domain_id, document=parsed, queue=doc_queue
@@ -869,6 +909,7 @@ class DocSession:
             await pp.wait()
             if pp.status == TaskStatus.SUCCESS:
                 payload = pp.result or {}
+                postprocessed = True
         except Exception as exc:
             logger.warning("Post-parse step failed for %s: %s", source, exc)
 
@@ -876,6 +917,8 @@ class DocSession:
             parsed.metadata.update(payload)
 
         self._register_document(source, parsed, domain_id)
+        if postprocessed:
+            self._postprocessed_sources.add(source)
         self.activate(source)
         self._append_ingest_notices(source, domain_id, payload)
         AuditLogger.log(
@@ -883,9 +926,10 @@ class DocSession:
         )
 
         # Keep one PDF slice ahead of what the user has revealed.
-        if self.loaded_documents[source].is_paged:
+        loaded_doc = self.loaded_documents[source]
+        if loaded_doc.is_paged and self._should_prefetch(loaded_doc):
             self._submit(
-                self._prefetch(source, self.loaded_documents[source].rendered_pages + 1),
+                self._prefetch(source, loaded_doc.rendered_pages + 1),
                 kind="prefetch",
                 source=source,
             )
@@ -981,6 +1025,7 @@ class DocSession:
             return False
         self._doc_domains.pop(loaded.source, None)
         self._doc_queues.pop(loaded.source, None)
+        self._postprocessed_sources.discard(loaded.source)
         with contextlib.suppress(ValueError):
             self.ingestion_history.remove(loaded.source)
         self.cancel_source_jobs(loaded.source)
@@ -1031,6 +1076,17 @@ class DocSession:
     ) -> dict[str, Any]:
         job = self.seek_page(source, page, window)
         return self.wait_job(job.job_id, timeout=timeout)
+
+    def _should_prefetch(self, loaded: LoadedDocument) -> bool:
+        """Whether to eagerly prefetch one PDF slice ahead in the background."""
+        raw_env = os.environ.get("SQWAKVOX_PDF_PREFETCH", "").strip().lower()
+        if raw_env in ("0", "false", "no", "off"):
+            return False
+        if raw_env in ("1", "true", "yes", "on"):
+            return True
+        if loaded.domain_id == "swe" and bool(loaded.structured.metadata.get("fast_pdf")):
+            return True
+        return self.prefetch_next_slice
 
     async def _cancel_pending_prefetches(self, loaded: LoadedDocument) -> None:
         """Revoke all in-flight prefetch tasks for *loaded* and unblock waiters."""
@@ -1166,12 +1222,15 @@ class DocSession:
         loaded.structured.tables.extend(batch.tables)
         loaded.rendered_pages = start_page + pages_in_batch - 1
         loaded.next_batch = loaded.rendered_pages // max(1, loaded.batch_size)
+        self._postprocessed_sources.discard(source)
 
         if source == self._active_source:
             self.doc_context = get_domain(loaded.domain_id).context_for(loaded.structured)
         self._emit(EVENT_RENDER, {"source": source, "page_range": self.page_info(source)})
         # Keep one PDF slice ahead of what the user has revealed.
-        if not loaded.total_pages or loaded.rendered_pages < loaded.total_pages:
+        if (
+            not loaded.total_pages or loaded.rendered_pages < loaded.total_pages
+        ) and self._should_prefetch(loaded):
             self._submit(
                 self._prefetch(source, loaded.rendered_pages + 1),
                 kind="prefetch",
@@ -1226,12 +1285,13 @@ class DocSession:
         )
         loaded.structured.tables = [*batch.tables, *loaded.structured.tables]
         loaded.window_start = start_page
+        self._postprocessed_sources.discard(source)
 
         if source == self._active_source:
             self.doc_context = get_domain(loaded.domain_id).context_for(loaded.structured)
         self._emit(EVENT_RENDER, {"source": source, "page_range": self.page_info(source)})
         # Keep one earlier slice prefetched if the user is paging upward.
-        if loaded.window_start > 1:
+        if loaded.window_start > 1 and self._should_prefetch(loaded):
             prev_end = loaded.window_start - 1
             prev_start = max(1, prev_end - batch_size + 1)
             self._submit(
@@ -1288,6 +1348,7 @@ class DocSession:
         loaded.next_batch = loaded.rendered_pages // max(1, loaded.batch_size)
         loaded.structured.raw_markdown = batch.raw_markdown
         loaded.structured.tables = list(batch.tables)
+        self._postprocessed_sources.discard(source)
 
         if source == self._active_source:
             self.doc_context = get_domain(loaded.domain_id).context_for(loaded.structured)
@@ -1295,7 +1356,9 @@ class DocSession:
         self._emit(EVENT_RENDER, {"source": source, "page_range": page_range})
         self._emit(EVENT_DOCUMENT, {"event": "seeked", "document": self.documents()})
         # Keep one PDF slice ahead of the newly seeked window.
-        if not loaded.total_pages or loaded.rendered_pages < loaded.total_pages:
+        if (
+            not loaded.total_pages or loaded.rendered_pages < loaded.total_pages
+        ) and self._should_prefetch(loaded):
             self._submit(
                 self._prefetch(source, loaded.rendered_pages + 1),
                 kind="prefetch",
@@ -1372,16 +1435,28 @@ class DocSession:
         model_id: str | None = None,
         api_key: str | None = None,
         source: str | None = None,
+        *,
+        remember: bool = True,
     ) -> Job:
-        """Send *query* to the active document's agent; returns a :class:`Job`."""
+        """Send *query* to the active document's agent; returns a :class:`Job`.
+
+        ``model_id`` and ``api_key`` apply to this call and, by default, also
+        update the session-wide defaults. Set ``remember=False`` to keep them
+        call-scoped (used by presenters such as ACP that keep per-client
+        credentials).
+        """
         source = source or self._active_source
         if source is None:
             raise ValueError("No active document loaded")
-        if model_id:
+        if model_id and remember:
             self.model_id = model_id
-        if api_key:
+        if api_key and remember:
             self._api_key = api_key.strip()
-        return self._submit(self._ask(source, query), kind="ask", source=source)
+        return self._submit(
+            self._ask(source, query, model_id=model_id, api_key=api_key),
+            kind="ask",
+            source=source,
+        )
 
     def ask_and_wait(
         self,
@@ -1389,21 +1464,30 @@ class DocSession:
         model_id: str | None = None,
         api_key: str | None = None,
         source: str | None = None,
+        *,
+        remember: bool = True,
     ) -> dict[str, Any]:
-        return self.wait_job(self.ask(query, model_id, api_key, source).job_id)
+        return self.wait_job(self.ask(query, model_id, api_key, source, remember=remember).job_id)
 
-    async def _ask(self, source: str, user_query: str) -> dict[str, Any]:
+    async def _ask(
+        self,
+        source: str,
+        user_query: str,
+        *,
+        model_id: str | None = None,
+        api_key: str | None = None,
+    ) -> dict[str, Any]:
         """Post-parse → publish → execute_agent, streaming results as events."""
         loaded = self.loaded_documents.get(source)
         if loaded is None:
             return {"ok": False, "error": "Document not loaded."}
         domain_id = loaded.domain_id
-        model_id = self.model_id
+        model_id = model_id or self.model_id
         chat_logger.info("User query (%s): %s", domain_id, user_query)
         self.append_chat(source, "user", user_query)
 
-        # The worker's own environment is the fallback (see ModelProvider).
-        key = self._api_key or ModelProvider.resolve_key(model_id)[1]
+        # Per-call key wins; then the session default; then the worker env.
+        key = (api_key or "").strip() or self._api_key or ModelProvider.resolve_key(model_id)[1]
         if not key:
             message = (
                 "No API key available. Provide one in the sidebar or set the "
@@ -1415,27 +1499,28 @@ class DocSession:
 
         self._emit(EVENT_PROGRESS, {"source": source, "message": "Agent is thinking..."})
 
-        # --- Step 1: domain post-parse (fresh data store / index) ---
-        data_store: dict[str, str] = {}
-        extras: dict[str, Any] = {}
-        try:
-            pp = await self.presenter.postprocess_document(
-                domain_id=domain_id, document=loaded.structured, queue=self.queue_of(source)
-            )
-            await pp.wait()
-            if pp.status == TaskStatus.SUCCESS:
-                payload = pp.result or {}
-                data_store = dict(payload.get("data_store", {}))
-                extras = {k: v for k, v in payload.items() if k != "data_store"}
-                if extras:
-                    loaded.structured.metadata.update(extras)
-        except Exception as exc:
-            message = extract_message(str(exc))
-            self._emit(EVENT_ERROR, {"source": source, "message": message})
-            return {"ok": False, "error": message}
+        # --- Step 1: domain post-parse (reuse cached result unless window changed) ---
+        data_store: dict[str, str] = self.data_store(source)
+        if source not in self._postprocessed_sources:
+            try:
+                pp = await self.presenter.postprocess_document(
+                    domain_id=domain_id, document=loaded.structured, queue=self.queue_of(source)
+                )
+                await pp.wait()
+                if pp.status == TaskStatus.SUCCESS:
+                    payload = pp.result or {}
+                    data_store = dict(payload.get("data_store", {}))
+                    extras = {k: v for k, v in payload.items() if k != "data_store"}
+                    if extras:
+                        loaded.structured.metadata.update(extras)
+                    self._postprocessed_sources.add(source)
+            except Exception as exc:
+                message = extract_message(str(exc))
+                self._emit(EVENT_ERROR, {"source": source, "message": message})
+                return {"ok": False, "error": message}
 
-        if data_store:
-            loaded.structured.metadata["data_store"] = data_store
+            if data_store:
+                loaded.structured.metadata["data_store"] = data_store
         with contextlib.suppress(Exception):
             session_registry.publish_active_document(
                 doc_name=loaded.file_name,

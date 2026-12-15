@@ -221,9 +221,7 @@ def test_document_detail_without_a_document_raises(session: DocSession) -> None:
 # --------------------------------------------------------------------- paging
 
 
-def test_paged_pdf_exposes_page_info_and_loads_more(
-    session: DocSession, tmp_path: Path
-) -> None:
+def test_paged_pdf_exposes_page_info_and_loads_more(session: DocSession, tmp_path: Path) -> None:
     # Only a real local .pdf is sliced page by page (see DocSession._open_document).
     pdf = tmp_path / "big.pdf"
     pdf.write_bytes(b"%PDF-1.4\n")
@@ -451,6 +449,56 @@ def test_ask_records_the_answer_in_the_transcript(session: DocSession) -> None:
     assert session.presenter.queries[0]["api_key"] == "k" * 20
 
 
+def test_ask_remember_false_keeps_per_call_credentials(session: DocSession) -> None:
+    session.open_document_and_wait("/tmp/report.pdf")
+    original_model = session.model_id
+
+    result = session.ask_and_wait(
+        "what is the revenue?",
+        "anthropic:claude-4.6",
+        "k" * 20,
+        remember=False,
+    )
+
+    assert result["ok"] is True
+    assert session.presenter.queries[0]["model_id"] == "anthropic:claude-4.6"
+    assert session.presenter.queries[0]["api_key"] == "k" * 20
+    assert session.model_id == original_model
+
+
+def test_ask_reuses_postprocess_until_page_window_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SQWAKVOX_MANAGED_WORKERS", "0")
+    postprocess_calls = 0
+
+    class CountingPostprocessPresenter(FakePresenter):
+        async def postprocess_document(self, *args: Any, **kwargs: Any) -> _Handle:
+            nonlocal postprocess_calls
+            postprocess_calls += 1
+            return await super().postprocess_document(*args, **kwargs)
+
+    pdf = tmp_path / "paged.pdf"
+    pdf.write_bytes(b"%PDF-1.4\n")
+    sess = DocSession(presenter=CountingPostprocessPresenter(), chat_log_dir=tmp_path)
+    try:
+        sess.open_document_and_wait(str(pdf))
+        assert postprocess_calls == 1
+
+        # Consecutive questions on the same loaded window reuse cached postprocess data.
+        sess.ask_and_wait("q1", "openai:gpt-5.5-high", "k" * 20)
+        sess.ask_and_wait("q2", "openai:gpt-5.5-high", "k" * 20)
+        assert postprocess_calls == 1
+        assert sess.presenter.queries[-1]["data_store"] == {"Revenue": "100"}
+
+        # Advancing the PDF window marks postprocess dirty for the next question.
+        sess.load_more_and_wait(str(pdf))
+        sess.ask_and_wait("q3", "openai:gpt-5.5-high", "k" * 20)
+        assert postprocess_calls == 2
+    finally:
+        sess.close()
+
+
 def test_ask_without_a_document_raises(session: DocSession) -> None:
     with pytest.raises(ValueError):
         session.ask("hello")
@@ -608,9 +656,7 @@ def test_failed_parse_marks_job_event_as_failure(session: DocSession) -> None:
     assert "SIGKILL" in (job_events[-1]["error"] or "")
 
 
-def test_paged_pdf_prefetches_only_one_slice_ahead(
-    session: DocSession, tmp_path: Path
-) -> None:
+def test_paged_pdf_prefetches_only_one_slice_ahead(session: DocSession, tmp_path: Path) -> None:
     """Opening a paged PDF must prefetch only one slice ahead, not the whole book."""
     pdf = tmp_path / "book.pdf"
     pdf.write_bytes(b"%PDF-1.4\n")
@@ -684,3 +730,31 @@ def test_set_session_replaces_the_default(tmp_path: Path, monkeypatch: pytest.Mo
         replacement.close()
         if original is not replacement:
             original.close()
+
+
+def test_load_mcp_servers_preserves_venv_symlink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Relative .venv/bin/python commands must not be dereferenced to system Python."""
+    venv_bin = tmp_path / ".venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    target = tmp_path / "system_python"
+    target.write_text("#!/bin/sh\n", encoding="utf-8")
+    venv_python = venv_bin / "python"
+    venv_python.symlink_to(target)
+
+    mcp_cfg = tmp_path / "mcp_servers.json"
+    mcp_cfg.write_text(
+        '{"mcpServers": {"skills": {"command": ".venv/bin/python", '
+        '"args": ["-m", "sqwakvox.mcp_skills_server"], "domains": ["swe"]}}}',
+        encoding="utf-8",
+    )
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("SQWAKVOX_MANAGED_WORKERS", "0")
+    sess = DocSession(presenter=FakePresenter(), chat_log_dir=tmp_path)
+    try:
+        configs = {name: cfg for name, cfg, _domains in sess.mcp_configs}
+        assert configs["skills"].command == str(venv_python)
+    finally:
+        sess.close()

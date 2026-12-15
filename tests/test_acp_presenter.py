@@ -15,6 +15,7 @@ from acp.schema import (
     ConfigOptionUpdate,
     CurrentModeUpdate,
     EnvVariable,
+    Implementation,
     McpServerStdio,
     ResourceContentBlock,
     SessionConfigOptionSelect,
@@ -72,6 +73,8 @@ class _FakePresenter:
     def __init__(self, *, slow_agent: bool = False) -> None:
         self.slow_agent = slow_agent
         self.cancelled: list[str] = []
+        self.last_execute: dict[str, Any] = {}
+        self.parse_calls: list[tuple[str, str, tuple[int, int] | None]] = []
 
     async def parse_document(
         self,
@@ -85,6 +88,7 @@ class _FakePresenter:
     ) -> Any:
         if on_progress is not None:
             on_progress(TaskStatus.STARTED, None)
+        self.parse_calls.append((source, domain_id, page_range))
         start, end = page_range if page_range else (1, 10)
         is_pdf = source.lower().endswith(".pdf")
         meta: dict[str, Any] = {"domain_id": domain_id}
@@ -121,8 +125,9 @@ class _FakePresenter:
         user_query: str,
         on_progress: Any = None,
         on_complete: Any = None,
-        **_kwargs: Any,
+        **kwargs: Any,
     ) -> Any:
+        self.last_execute = {"user_query": user_query, **kwargs}
         if on_progress is not None:
             on_progress(TaskStatus.STARTED, None)
         if self.slow_agent:
@@ -222,9 +227,7 @@ async def test_initialize_and_new_session_expose_modes_models_and_commands(
     assert {m.id for m in created.modes.available_modes} >= {"financial", "swe"}
     assert created.config_options is not None
     by_id = {
-        opt.id: opt
-        for opt in created.config_options
-        if isinstance(opt, SessionConfigOptionSelect)
+        opt.id: opt for opt in created.config_options if isinstance(opt, SessionConfigOptionSelect)
     }
     assert by_id["mode"].category == "mode"
     assert by_id["model"].category == "model"
@@ -252,9 +255,7 @@ async def test_initialize_and_new_session_expose_modes_models_and_commands(
 
 
 @pytest.mark.asyncio
-async def test_set_mode_and_config_option_updates_state(
-    acp_harness: Any, tmp_path: Path
-) -> None:
+async def test_set_mode_and_config_option_updates_state(acp_harness: Any, tmp_path: Path) -> None:
     agent, client, session = acp_harness()
     created = await agent.new_session(cwd=str(tmp_path))
     sid = created.session_id
@@ -280,6 +281,59 @@ async def test_set_mode_and_config_option_updates_state(
         await agent.set_session_mode(session_id=sid, mode_id="nonexistent")
     with pytest.raises(RequestError):
         await agent.set_config_option(config_id="unknown", session_id=sid, value="x")
+
+
+@pytest.mark.asyncio
+async def test_model_and_key_slash_commands(acp_harness: Any, tmp_path: Path) -> None:
+    agent, client, session = acp_harness()
+    doc = tmp_path / "notes.md"
+    doc.write_text("# Notes\nhello", encoding="utf-8")
+    created = await agent.new_session(cwd=str(tmp_path))
+    sid = created.session_id
+    await agent.prompt(sid, [TextContentBlock(text="/open notes.md")])
+
+    # `/model` without arguments lists selectable models.
+    client.updates.clear()
+    await agent.prompt(sid, [TextContentBlock(text="/model")])
+    listing = "".join(client.agent_texts(sid))
+    assert "Available Models" in listing
+    assert "openai:gpt-5.5-high" in listing
+
+    # `/model <id>` updates the session picker and config options.
+    client.updates.clear()
+    await agent.prompt(sid, [TextContentBlock(text="/model anthropic:claude-4.6")])
+    config_updates = [u for _sid, u in client.updates if isinstance(u, ConfigOptionUpdate)]
+    assert config_updates
+    assert any(
+        isinstance(opt, SessionConfigOptionSelect)
+        and opt.id == "model"
+        and opt.current_value == "anthropic:claude-4.6"
+        for opt in config_updates[-1].config_options
+    )
+
+    # `/key <provider> <key>` stores the key without echoing it back.
+    client.updates.clear()
+    await agent.prompt(sid, [TextContentBlock(text="/key anthropic sk-ant-test-secret")])
+    texts = "".join(client.agent_texts(sid))
+    assert "sk-ant-test-secret" not in texts
+    assert "Stored the `anthropic` API key" in texts
+
+    # The next query uses the session model and key.
+    client.updates.clear()
+    await agent.prompt(sid, [TextContentBlock(text="What is inside?")])
+    last = session.presenter.last_execute  # type: ignore[attr-defined]
+    assert last["model_id"] == "anthropic:claude-4.6"
+    assert last["api_key"] == "sk-ant-test-secret"
+
+    # `/key clear [provider]` removes it.
+    client.updates.clear()
+    await agent.prompt(sid, [TextContentBlock(text="/key clear anthropic")])
+    assert "Cleared the `anthropic` API key" in "".join(client.agent_texts(sid))
+
+    # A bare `/key <key>` targets the current model's provider.
+    client.updates.clear()
+    await agent.prompt(sid, [TextContentBlock(text="/key sk-ant-second-key")])
+    assert "Stored the `anthropic` API key" in "".join(client.agent_texts(sid))
 
 
 @pytest.mark.asyncio
@@ -398,9 +452,7 @@ async def test_cancel_stops_inflight_prompt(acp_harness: Any, tmp_path: Path) ->
     sid = created.session_id
     await agent.prompt(sid, [TextContentBlock(text="/open slow.md")])
 
-    prompt_task = asyncio.create_task(
-        agent.prompt(sid, [TextContentBlock(text="Take your time")])
-    )
+    prompt_task = asyncio.create_task(agent.prompt(sid, [TextContentBlock(text="Take your time")]))
     await asyncio.sleep(0.05)
     await agent.cancel(sid)
     resp = await asyncio.wait_for(prompt_task, timeout=2.0)
@@ -435,3 +487,133 @@ def test_resolve_source_handles_urls_and_file_uris(tmp_path: Path) -> None:
     assert _resolve_source("https://example.com/docs", str(tmp_path)) == "https://example.com/docs"
     assert _resolve_source(sample.as_uri(), str(tmp_path)) == str(sample.resolve())
     assert _resolve_source("my report.pdf", str(tmp_path)) == str(sample.resolve())
+
+
+@pytest.mark.asyncio
+async def test_sqwakoxy_presenter_context_and_resource_link_single_ingest_and_tab_switch(
+    acp_harness: Any, tmp_path: Path
+) -> None:
+    """Sqwakoxy attaches ``[Presenter context]`` + ``ResourceLink`` to every prompt.
+
+    Regression guard:
+    1. ``/open`` must ingest the document only ONCE (not once for the
+       ``ResourceLink`` and a second time for ``/open``) and must keep the
+       session's ``domain_id`` rather than parsing ``[Presenter`` as the domain.
+    2. Re-sending ``/open <path>`` for an already-loaded document in the same
+       domain (Sqwakoxy tab switch) activates in-memory instead of re-running
+       Docling, unless ``--reload`` is passed.
+    3. ``/model``, ``/key``, and ``/close`` ignore trailing ``[Presenter context]``
+       blocks and attached ``ResourceLink`` blocks.
+    """
+    agent, client, session = acp_harness()
+    doc_a = tmp_path / "pyalgo.pdf"
+    doc_b = tmp_path / "notes.md"
+    doc_a.write_bytes(b"%PDF-1.4 dummy")
+    doc_b.write_text("# Notes\nhello", encoding="utf-8")
+
+    await agent.initialize(
+        protocol_version=1,
+        client_info=Implementation(name="sqwakvox-gui", version="0.1.0"),
+    )
+    created = await agent.new_session(cwd=str(tmp_path))
+    sid = created.session_id
+    await agent.set_session_mode(session_id=sid, mode_id="swe")
+
+    presenter_ctx_block = TextContentBlock(
+        text=(
+            f"[Presenter context]\nDocument: {doc_a}\n"
+            "Active page: 1 of 30\n[/Presenter context]\n\n"
+        )
+    )
+    res_link_a = ResourceContentBlock(name="pyalgo.pdf", uri=doc_a.as_uri())
+
+    # 1. /open with Presenter context + ResourceLink -> single parse in 'swe' domain.
+    client.updates.clear()
+    await agent.prompt(
+        sid,
+        [
+            TextContentBlock(text=f'/open "{doc_a}"'),
+            presenter_ctx_block,
+            res_link_a,
+        ],
+    )
+    presenter: _FakePresenter = session.presenter  # type: ignore[assignment]
+    initial_slices = [c for c in presenter.parse_calls if c[2] == (1, 10)]
+    assert initial_slices == [(str(doc_a), "swe", (1, 10))]
+    assert session.domain_of(str(doc_a)) == "swe"
+    open_reply = "".join(client.agent_texts(sid))
+    assert "**(active)**" in open_reply
+    assert "pages 1-10/30" in open_reply
+    # GUI document-canvas client suppresses redundant markdown body dump on /open.
+    assert "# pyalgo.pdf pages 1-10" not in open_reply
+
+    # 2. Open second doc, then switch back via /open <doc_a> (Sqwakoxy tab switch).
+    await agent.prompt(sid, [TextContentBlock(text=f'/open "{doc_b}"')])
+    assert session.active_document_name() == "notes.md"
+    parses_before_switch = len(presenter.parse_calls)
+
+    client.updates.clear()
+    await agent.prompt(
+        sid,
+        [TextContentBlock(text=f'/open "{doc_a}"'), presenter_ctx_block, res_link_a],
+    )
+    assert session.active_document_name() == "pyalgo.pdf"
+    assert len(presenter.parse_calls) == parses_before_switch
+    assert "**(active)**" in "".join(client.agent_texts(sid))
+
+    # Explicit --reload still forces a fresh parse.
+    await agent.prompt(sid, [TextContentBlock(text=f'/open "{doc_b}" --reload')])
+    assert len(presenter.parse_calls) == parses_before_switch + 1
+
+    # 3. /model and /key succeed even with trailing [Presenter context] + ResourceLink.
+    client.updates.clear()
+    await agent.prompt(
+        sid,
+        [
+            TextContentBlock(text="/model anthropic:claude-4.6"),
+            presenter_ctx_block,
+            res_link_a,
+        ],
+    )
+    assert "Model set to `anthropic:claude-4.6`" in "".join(client.agent_texts(sid))
+
+    client.updates.clear()
+    await agent.prompt(
+        sid,
+        [
+            TextContentBlock(text="/key anthropic sk-ant-gui-secret"),
+            presenter_ctx_block,
+            res_link_a,
+        ],
+    )
+    assert "Stored the `anthropic` API key" in "".join(client.agent_texts(sid))
+
+    # 4. Chat prompt keeps primary attachment active in multi-doc mode without
+    #    spamming 'Activated already-loaded' and forwards [Presenter context].
+    res_link_b = ResourceContentBlock(name="notes.md", uri=doc_b.as_uri())
+    await agent.prompt(sid, [TextContentBlock(text=f'/open "{doc_a}"')])
+    client.updates.clear()
+    await agent.prompt(
+        sid,
+        [
+            presenter_ctx_block,
+            TextContentBlock(text="Explain chapter 1"),
+            res_link_a,
+            res_link_b,
+        ],
+    )
+    assert session.active_document_name() == "pyalgo.pdf"
+    chat_out = "".join(client.agent_texts(sid))
+    assert "Activated already-loaded" not in chat_out
+    assert "Answered:" in chat_out
+    assert "[Presenter context]" in presenter.last_execute["user_query"]
+
+    # 5. /close includes updated Open Documents summary for GUI tab sync.
+    client.updates.clear()
+    await agent.prompt(
+        sid,
+        [TextContentBlock(text="/close"), presenter_ctx_block, res_link_a],
+    )
+    close_out = "".join(client.agent_texts(sid))
+    assert "Closed" in close_out
+    assert "### Open Documents" in close_out

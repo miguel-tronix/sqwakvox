@@ -429,9 +429,7 @@ def _paged_doc(
     )
 
 
-def _stub_paged_parse(
-    monkeypatch: pytest.MonkeyPatch, app: SqwakvoxApp
-) -> list[tuple[int, int]]:
+def _stub_paged_parse(monkeypatch: pytest.MonkeyPatch, app: SqwakvoxApp) -> list[tuple[int, int]]:
     """Replace presenter.parse_document with a fake serving per-page slices."""
     calls: list[tuple[int, int]] = []
 
@@ -528,7 +526,7 @@ async def test_seek_to_page_replaces_the_visible_window(
 async def test_load_more_appends_the_next_slice(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """"Load more ↓" appends the following slice and advances the window end."""
+    """ "Load more ↓" appends the following slice and advances the window end."""
     app = SqwakvoxApp()
     async with app.run_test() as pilot:
         _stub_paged_parse(monkeypatch, app)
@@ -561,7 +559,7 @@ async def test_load_more_appends_the_next_slice(
 async def test_load_previous_prepends_earlier_slices(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """"Load more ↑" prepends the slice above the window, moves the window
+    """ "Load more ↑" prepends the slice above the window, moves the window
     start up, and locks once page 1 is reached (web presenter parity)."""
     app = SqwakvoxApp()
     async with app.run_test() as pilot:
@@ -724,5 +722,3 @@ async def test_render_pane_virtualized_render_resize_and_clear() -> None:
         pane.clear_document()
         await pilot.pause()
         assert pane.virtual_size.height == 0
-
-

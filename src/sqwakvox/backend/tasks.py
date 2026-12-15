@@ -17,9 +17,12 @@ ids fall back to the financial domain, so old queued messages keep working.
 from __future__ import annotations
 
 import logging
+import os
+import threading
 from typing import Any
 
 from celery import shared_task
+from celery.signals import worker_process_init
 
 from sqwakvox.backend.celery_app import celery_app  # noqa: F401 — registers tasks
 from sqwakvox.controller import AppController
@@ -51,6 +54,35 @@ def _get_controller() -> AppController:
     if _controller is None:
         _controller = AppController()
     return _controller
+
+
+def _maybe_prewarm_docling(**_kwargs: Any) -> None:
+    """Pre-warm Docling's non-OCR PDF converter inside the dedicated Docling worker."""
+    if os.environ.get("SQWAKVOX_PROCESS_ROLE", "").strip() != "worker:sqwakvox.docling":
+        return
+    if os.environ.get("SQWAKVOX_PREWARM_DOCLING", "1").strip().lower() in (
+        "0",
+        "false",
+        "no",
+        "off",
+    ):
+        return
+
+    def _warm() -> None:
+        try:
+            _ = _get_controller().no_ocr_converter
+            logger.info("Pre-warmed Docling no_ocr_converter in worker pid=%d", os.getpid())
+        except Exception as exc:
+            logger.debug("Docling background pre-warm skipped: %s", exc)
+
+    threading.Thread(
+        target=_warm,
+        name="sqwakvox-docling-prewarm",
+        daemon=True,
+    ).start()
+
+
+worker_process_init.connect(_maybe_prewarm_docling, weak=False)
 
 
 def _is_revoked(self: Any) -> bool:

@@ -11,6 +11,8 @@ agree on where files live:
 - ``SQWAKVOX_STATE_DIR``       -> ``<data>/state``       (fallback: ``None``, no snapshots)
 - ``SQWAKVOX_SWE_INDEX_DIR``   -> local ``/tmp/sqwakvox/swe`` when ``SQWAKVOX_DATA_DIR``
   is set (so live SQLite never runs over GCS FUSE), otherwise ``~/.sqwakvox/swe``.
+- ``SQWAKVOX_DOCLING_CACHE_DIR`` -> ``<data>/cache/docling`` when ``SQWAKVOX_DATA_DIR``
+  is set, otherwise ``~/.sqwakvox/cache/docling`` (set ``0``/``off``/``none`` to disable).
 """
 
 from __future__ import annotations
@@ -115,14 +117,16 @@ def swe_index_dir() -> Path:
 
 
 def docling_cache_dir() -> Path | None:
-    """Return the directory for cached converted Docling slices, or None."""
-    override = _env_path("SQWAKVOX_DOCLING_CACHE_DIR")
-    if override is not None:
-        return override
+    """Return the directory for cached converted Docling slices, or None when disabled."""
+    raw_override = os.environ.get("SQWAKVOX_DOCLING_CACHE_DIR", "").strip()
+    if raw_override:
+        if raw_override.lower() in ("0", "false", "no", "off", "none"):
+            return None
+        return Path(raw_override)
     root = data_dir()
     if root is not None:
         return root / "cache" / "docling"
-    return None
+    return Path.home() / ".sqwakvox" / "cache" / "docling"
 
 
 def _file_sha256(path: Path) -> str:

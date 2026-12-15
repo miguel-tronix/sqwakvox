@@ -30,6 +30,8 @@ import asyncio
 import contextlib
 import importlib.metadata
 import logging
+import os
+import re
 import shlex
 import sys
 import uuid
@@ -101,6 +103,7 @@ from sqwakvox.doc_session import (
     SessionEvent,
     get_session,
 )
+from sqwakvox.models import ModelProvider
 
 logger = logging.getLogger(__name__)
 
@@ -137,6 +140,39 @@ def _package_version() -> str:
 
 def _utc_now_iso() -> str:
     return datetime.now(UTC).isoformat().replace("+00:00", "Z")
+
+
+def _provider_of(model_id: str) -> str:
+    """Provider prefix for a ``provider:model`` id (e.g. ``openai``)."""
+    return model_id.split(":", 1)[0].strip().lower()
+
+
+def _known_providers() -> dict[str, str]:
+    """Map every selectable provider prefix to the env var that holds its key."""
+    providers: dict[str, str] = {}
+    for model_id, meta in ModelProvider.MAP.items():
+        providers.setdefault(_provider_of(model_id), str(meta.get("env_var", "")))
+    return providers
+
+
+def _normalize_provider(value: str) -> str | None:
+    """Accept a bare provider (``openai``) or a full model id (``openai:...``)."""
+    candidate = value.strip().lower()
+    providers = _known_providers()
+    if candidate in providers:
+        return candidate
+    prefix = _provider_of(candidate)
+    return prefix if prefix in providers else None
+
+
+def _key_status(provider: str, state: _ACPSessionState) -> str:
+    """Describe where a provider key comes from without revealing the key."""
+    if state.api_keys.get(provider):
+        return "session key"
+    env_var = _known_providers().get(provider, "")
+    if env_var and os.environ.get(env_var, "").strip():
+        return "environment key"
+    return "key not set"
 
 
 #: Default character limit for inline page/document display (use ``/show full``
@@ -179,6 +215,16 @@ def _available_commands() -> list[AvailableCommand]:
         _cmd("search", "Search SWE FTS5 indexed chunks", "<query>"),
         _cmd("skills", "List stored SWE skills"),
         _cmd("clear", "Clear chat history for the active document"),
+        _cmd(
+            "model",
+            "Show or choose the LLM model for this session",
+            "[provider:model]",
+        ),
+        _cmd(
+            "key",
+            "Set, show, or clear an in-memory API key for a provider",
+            "[provider] [api-key] | clear [provider]",
+        ),
         _cmd("status", "Show active document, model, domain, running jobs, and workers"),
     ]
 
@@ -201,14 +247,41 @@ def _resolve_source(raw: str, cwd: str) -> str:
     return str(path.resolve()) if path.exists() else value
 
 
-def _extract_prompt_parts(blocks: list[PromptBlock], cwd: str) -> tuple[list[str], str]:
-    """Split ACP prompt blocks into ``(attached_sources, combined_text)``."""
+_PRESENTER_CONTEXT_RE = re.compile(
+    r"\[Presenter context\]\s*(.*?)\s*\[/Presenter context\]",
+    re.DOTALL,
+)
+
+
+def _split_presenter_context(raw: str) -> tuple[str, str]:
+    """Separate ``[Presenter context]...[/Presenter context]`` blocks from user text."""
+    contexts: list[str] = []
+
+    def _collect(match: re.Match[str]) -> str:
+        inner = match.group(1).strip()
+        if inner:
+            contexts.append(inner)
+        return ""
+
+    cleaned = _PRESENTER_CONTEXT_RE.sub(_collect, raw).strip()
+    return cleaned, "\n".join(contexts).strip()
+
+
+def _extract_prompt_parts_with_context(
+    blocks: list[PromptBlock], cwd: str
+) -> tuple[list[str], str, str]:
+    """Split ACP prompt blocks into ``(attached_sources, user_text, presenter_context)``."""
     sources: list[str] = []
     texts: list[str] = []
+    contexts: list[str] = []
     for block in blocks:
         if isinstance(block, TextContentBlock):
             if block.text.strip():
-                texts.append(block.text)
+                cleaned, ctx = _split_presenter_context(block.text)
+                if ctx:
+                    contexts.append(ctx)
+                if cleaned:
+                    texts.append(cleaned)
         elif isinstance(block, ResourceContentBlock):
             resolved = _resolve_source(block.uri, cwd)
             if resolved and resolved not in sources:
@@ -223,7 +296,13 @@ def _extract_prompt_parts(blocks: list[PromptBlock], cwd: str) -> tuple[list[str
             elif isinstance(resource, TextResourceContents) and resource.text.strip():
                 label = uri or "attached-resource"
                 texts.append(f"[Attached {label}]\n{resource.text}")
-    return sources, "\n\n".join(texts).strip()
+    return sources, "\n\n".join(texts).strip(), "\n\n".join(contexts).strip()
+
+
+def _extract_prompt_parts(blocks: list[PromptBlock], cwd: str) -> tuple[list[str], str]:
+    """Split ACP prompt blocks into ``(attached_sources, combined_text)``."""
+    sources, text, _ctx = _extract_prompt_parts_with_context(blocks, cwd)
+    return sources, text
 
 
 def _format_page_range(page_info: dict[str, Any]) -> str:
@@ -251,18 +330,21 @@ def _format_docs(docs: list[dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
-def _format_status(snapshot: dict[str, Any], domain_id: str) -> str:
+def _format_status(snapshot: dict[str, Any], domain_id: str, state: _ACPSessionState) -> str:
     active = snapshot.get("active_document_name") or "(none)"
     docs = snapshot.get("documents") or []
     jobs = snapshot.get("jobs") or []
     workers = snapshot.get("workers") or []
     mcp_servers = [s.get("name", "?") for s in (snapshot.get("mcp_servers") or [])]
+    model_id = state.model_id or str(snapshot.get("model_id", ""))
+    provider = _provider_of(model_id)
     lines = [
         "### Sqwakvox Session Status",
         f"- **Active document:** `{active}`",
         f"- **Default expert domain:** `{domain_id}`",
         f"- **Active document domain:** `{snapshot.get('active_domain_id', domain_id)}`",
-        f"- **Model:** `{snapshot.get('model_id', '')}`",
+        f"- **Model:** `{model_id}`",
+        f"- **API key ({provider or 'model'}):** {_key_status(provider, state)}",
         f"- **Open documents:** {len(docs)}",
         f"- **Running jobs:** {len(jobs)}",
         f"- **Managed workers:** {', '.join(f'`{w}`' for w in workers) if workers else 'none'}",
@@ -358,6 +440,9 @@ class _ACPSessionState:
     session_id: str
     cwd: str
     domain_id: str
+    model_id: str = ""
+    #: Provider prefix -> API key, kept in memory for this ACP session only.
+    api_keys: dict[str, str] = field(default_factory=dict, repr=False)
     updated_at: str = field(default_factory=_utc_now_iso)
     title: str | None = None
     active_job_id: str | None = None
@@ -377,11 +462,13 @@ class SqwakvoxACPAgent:
     ) -> None:
         self._session = session if session is not None else get_session()
         self._default_domain = default_domain
+        self._default_model = default_model or self._session.model_id
         if default_model:
             self._session.set_credentials(default_model, "")
         self._conn: Client | None = None
         self._sessions: dict[str, _ACPSessionState] = {}
         self._bg_tasks: set[asyncio.Task[Any]] = set()
+        self._client_has_document_canvas: bool = False
 
     @property
     def session(self) -> DocSession:
@@ -400,7 +487,31 @@ class SqwakvoxACPAgent:
         client_info: Implementation | None = None,
         **kwargs: Any,
     ) -> InitializeResponse:
-        del client_capabilities, client_info, kwargs
+        del kwargs
+        has_doc_meta = False
+        if client_capabilities is not None:
+            meta: Any = getattr(client_capabilities, "field_meta", None) or getattr(
+                client_capabilities, "_meta", None
+            )
+            if meta is None and hasattr(client_capabilities, "model_dump"):
+                with contextlib.suppress(Exception):
+                    meta = client_capabilities.model_dump(by_alias=True).get("_meta")
+            if isinstance(meta, dict) and "_document" in meta:
+                has_doc_meta = True
+        is_gui_client = bool(
+            client_info is not None
+            and getattr(client_info, "name", "") in ("sqwakvox-gui", "sqwakoxy")
+        )
+        self._client_has_document_canvas = has_doc_meta or is_gui_client
+        if (os.cpu_count() or 2) <= 4 and not os.environ.get("SQWAKVOX_PDF_PREFETCH", "").strip():
+            self._session.prefetch_next_slice = False
+
+        # Pre-warm Celery workers (and Docling weights) in the background so the
+        # first document open does not pay the cold worker startup penalty.
+        warm_task = asyncio.create_task(asyncio.to_thread(self._session.prewarm_workers))
+        self._bg_tasks.add(warm_task)
+        warm_task.add_done_callback(self._bg_tasks.discard)
+
         negotiated = min(protocol_version, PROTOCOL_VERSION)
         return InitializeResponse(
             protocol_version=negotiated,
@@ -431,6 +542,7 @@ class SqwakvoxACPAgent:
             session_id=session_id,
             cwd=cwd,
             domain_id=self._default_domain,
+            model_id=self._default_model,
         )
         self._sessions[session_id] = state
         if mcp_servers:
@@ -459,10 +571,12 @@ class SqwakvoxACPAgent:
                 session_id=session_id,
                 cwd=cwd,
                 domain_id=self._session.domain_of(None) or self._default_domain,
+                model_id=self._default_model,
             )
             self._sessions[session_id] = state
         else:
             state.cwd = cwd or state.cwd
+            state.model_id = state.model_id or self._default_model
             state.updated_at = _utc_now_iso()
         if mcp_servers:
             self._register_client_mcp_servers(mcp_servers)
@@ -566,6 +680,8 @@ class SqwakvoxACPAgent:
                 raise RequestError.invalid_params(
                     {"value": f"Unknown model '{str_value}'. Available: {sorted(valid_models)}"}
                 )
+            state.model_id = str_value
+            # Keep the DocSession default in sync for the TUI/web presenters.
             self._session.set_credentials(str_value, "")
         else:
             raise RequestError.invalid_params({"configId": f"Unknown config option '{config_id}'."})
@@ -600,7 +716,7 @@ class SqwakvoxACPAgent:
                 value=str(m["model_id"]),
                 name=str(m["friendly_name"]),
                 description=(
-                    f"{m['env_var']} ({'configured' if m.get('configured') else 'not set'})"
+                    f"{m['env_var']} ({_key_status(_provider_of(str(m['model_id'])), state)})"
                 ),
             )
             for m in self._session.list_models()
@@ -617,9 +733,12 @@ class SqwakvoxACPAgent:
             SessionConfigOptionSelect(
                 id="model",
                 name="Model",
-                description="LLM model used for document chat queries",
+                description=(
+                    "LLM model used for document chat queries. Use "
+                    "`/key <provider> <api-key>` to add a key for this session."
+                ),
                 category="model",
-                current_value=self._session.model_id,
+                current_value=state.model_id or self._session.model_id,
                 options=model_opts,
             ),
         ]
@@ -652,10 +771,18 @@ class SqwakvoxACPAgent:
         state.active_task = asyncio.current_task()
 
         try:
-            attachments, text = _extract_prompt_parts(prompt, state.cwd)
+            attachments, text, presenter_context = _extract_prompt_parts_with_context(
+                prompt, state.cwd
+            )
 
-            # 1. Auto-ingest any @file / resource blocks attached to the prompt.
-            for src in attachments:
+            # 1. Dispatch slash commands directly to DocSession without first
+            #    auto-ingesting presenter ResourceLinks (which would otherwise
+            #    double-convert on `/open` or re-open right before `/close`).
+            if text.startswith("/"):
+                return await self._handle_slash_command(session_id, state, text)
+
+            # 2. Auto-ingest any @file / resource blocks attached to the prompt.
+            for idx, src in enumerate(attachments):
                 if state.cancelled:
                     return PromptResponse(stop_reason="cancelled")
                 ok = await self._open_or_activate(
@@ -663,10 +790,21 @@ class SqwakvoxACPAgent:
                     state,
                     src,
                     state.domain_id,
-                    show_preview=not bool(text),
+                    show_preview=not bool(text) and not self._client_has_document_canvas,
+                    quiet_if_loaded=bool(text),
+                    activate=(idx == 0),
                 )
                 if not ok and not text:
                     return PromptResponse(stop_reason="end_turn")
+
+            # In multi-document prompts (first attachment is the active doc),
+            # ensure the primary attachment remains active after iterating.
+            if (
+                len(attachments) > 1
+                and attachments[0] in self._session.loaded_documents
+                and self._session.active_source() != attachments[0]
+            ):
+                self._session.activate(attachments[0])
 
             if not text:
                 if not attachments:
@@ -676,10 +814,6 @@ class SqwakvoxACPAgent:
                         "`/open <path-or-url>` to load a document.",
                     )
                 return PromptResponse(stop_reason="end_turn")
-
-            # 2. Dispatch slash commands directly to DocSession.
-            if text.startswith("/"):
-                return await self._handle_slash_command(session_id, state, text)
 
             # 3. Natural-language query against the active document.
             if not self._session.active_source():
@@ -691,7 +825,12 @@ class SqwakvoxACPAgent:
                 )
                 return PromptResponse(stop_reason="end_turn")
 
-            return await self._run_ask(session_id, state, text)
+            full_query = (
+                f"[Presenter context]\n{presenter_context}\n[/Presenter context]\n\n{text}"
+                if presenter_context
+                else text
+            )
+            return await self._run_ask(session_id, state, full_query)
 
         except asyncio.CancelledError:
             if state.cancelled:
@@ -720,15 +859,37 @@ class SqwakvoxACPAgent:
                     session_id, "Usage: `/open <path-or-url> [financial|swe]`"
                 )
                 return PromptResponse(stop_reason="end_turn")
+            flag_args = {a.lower() for a in args[1:] if a.startswith("-")}
+            pos_args = [a for a in args[1:] if not a.startswith("-")]
+            force_reload = bool(flag_args & {"--reload", "--force", "-f"})
             source = _resolve_source(args[0], state.cwd)
-            domain_id = args[1] if len(args) > 1 else state.domain_id
+            valid_domains = {str(d["domain_id"]) for d in self._session.list_domains()}
+            domain_id = state.domain_id
+            for extra in pos_args:
+                low = extra.strip().lower()
+                if low in ("reload", "force"):
+                    force_reload = True
+                elif low in valid_domains:
+                    domain_id = low
+                else:
+                    await self._send_agent_text(
+                        session_id,
+                        f"Unknown domain `{extra}`. Available domains: "
+                        f"{', '.join(f'`{d}`' for d in sorted(valid_domains))}.",
+                    )
+                    return PromptResponse(stop_reason="end_turn")
+
+            already_same_domain = (
+                source in self._session.loaded_documents
+                and self._session.domain_of(source) == domain_id
+            )
             await self._open_or_activate(
                 session_id,
                 state,
                 source,
                 domain_id,
-                force_open=True,
-                show_preview=True,
+                force_open=force_reload or not already_same_domain,
+                show_preview=not self._client_has_document_canvas,
             )
             return PromptResponse(stop_reason="end_turn")
 
@@ -741,7 +902,7 @@ class SqwakvoxACPAgent:
             flags = {a.lower() for a in args}
             full = bool(flags & {"full", "all"})
             rendered = "rendered" in flags
-            detail = self._session.document_detail(include_text=True)
+            detail = self._session.document_detail(include_text=True, include_rendered=rendered)
             content = _format_document_content(
                 detail,
                 rendered=rendered,
@@ -760,9 +921,11 @@ class SqwakvoxACPAgent:
                 return PromptResponse(stop_reason="end_turn")
             target = self._resolve_doc_target(args[0])
             if target and self._session.activate(target):
+                docs_summary = _format_docs(self._session.documents())
                 await self._send_agent_text(
                     session_id,
-                    f"Switched active document to `{self._session.active_document_name()}`.",
+                    f"Switched active document to `{self._session.active_document_name()}`.\n\n"
+                    f"{docs_summary}",
                 )
             else:
                 await self._send_agent_text(
@@ -773,7 +936,8 @@ class SqwakvoxACPAgent:
         if cmd == "close":
             target = self._resolve_doc_target(args[0]) if args else self._session.active_source()
             if target and self._session.close_document(target):
-                await self._send_agent_text(session_id, f"Closed `{target}`.")
+                docs_summary = _format_docs(self._session.documents())
+                await self._send_agent_text(session_id, f"Closed `{target}`.\n\n{docs_summary}")
             else:
                 await self._send_agent_text(session_id, "No matching open document to close.")
             return PromptResponse(stop_reason="end_turn")
@@ -817,9 +981,16 @@ class SqwakvoxACPAgent:
                 await self._send_agent_text(session_id, "No active document to clear chat for.")
             return PromptResponse(stop_reason="end_turn")
 
+        if cmd in ("model", "models"):
+            return await self._handle_model_command(session_id, state, args)
+
+        if cmd in ("key", "keys"):
+            return await self._handle_key_command(session_id, state, args)
+
         if cmd == "status":
             await self._send_agent_text(
-                session_id, _format_status(self._session.snapshot(), state.domain_id)
+                session_id,
+                _format_status(self._session.snapshot(), state.domain_id, state),
             )
             return PromptResponse(stop_reason="end_turn")
 
@@ -838,6 +1009,152 @@ class SqwakvoxACPAgent:
         await self._send_agent_text(
             session_id,
             f"Unknown command `/{cmd}`. Use `/help` to list available Sqwakvox commands.",
+        )
+        return PromptResponse(stop_reason="end_turn")
+
+    async def _handle_model_command(
+        self, session_id: str, state: _ACPSessionState, args: list[str]
+    ) -> PromptResponse:
+        models = self._session.list_models()
+        valid = {str(m["model_id"]) for m in models}
+        current = state.model_id or self._session.model_id
+
+        if not args:
+            lines = [f"### Available Models (current: `{current}`)", ""]
+            for model in models:
+                model_id = str(model["model_id"])
+                marker = " **(current)**" if model_id == current else ""
+                status = _key_status(_provider_of(model_id), state)
+                lines.append(f"- `{model_id}` — {model['friendly_name']} ({status}){marker}")
+            lines += [
+                "",
+                "Switch with `/model <provider:model>`. Add a key with "
+                "`/key <provider> <api-key>`.",
+            ]
+            await self._send_agent_text(session_id, "\n".join(lines))
+            return PromptResponse(stop_reason="end_turn")
+
+        if len(args) > 1:
+            await self._send_agent_text(
+                session_id, "Usage: `/model <provider:model>` (run `/model` to list)."
+            )
+            return PromptResponse(stop_reason="end_turn")
+
+        requested = args[0].strip()
+        target = requested if requested in valid else None
+        if target is None and ":" not in requested:
+            matches = [mid for mid in valid if _provider_of(mid) == requested.lower()]
+            if len(matches) == 1:
+                target = matches[0]
+        if target is None:
+            await self._send_agent_text(
+                session_id,
+                f"Unknown model `{requested}`. Use `/model` to list the available models.",
+            )
+            return PromptResponse(stop_reason="end_turn")
+
+        state.model_id = target
+        state.updated_at = _utc_now_iso()
+        # Keep the shared DocSession default in sync for other presenters.
+        self._session.set_credentials(target, "")
+        await self._send_update(
+            session_id, ConfigOptionUpdate(config_options=self._build_config_options(state))
+        )
+
+        provider = _provider_of(target)
+        suffix = ""
+        if _key_status(provider, state) == "key not set":
+            env_var = _known_providers().get(provider, "")
+            suffix = (
+                f" No `{provider}` API key is set; add one with "
+                f"`/key {provider} <api-key>`" + (f" or set `{env_var}`." if env_var else ".")
+            )
+        await self._send_agent_text(session_id, f"Model set to `{target}`.{suffix}")
+        return PromptResponse(stop_reason="end_turn")
+
+    async def _handle_key_command(
+        self, session_id: str, state: _ACPSessionState, args: list[str]
+    ) -> PromptResponse:
+        providers = _known_providers()
+
+        if not args:
+            lines = ["### API Keys (in memory, per session)", ""]
+            for provider_name, env_var in providers.items():
+                lines.append(
+                    f"- `{provider_name}` — {_key_status(provider_name, state)} "
+                    f"(environment: `{env_var}`)"
+                )
+            lines += [
+                "",
+                "Set with `/key <provider> <api-key>`, or `/key <api-key>` to use the "
+                "current model's provider. Clear with `/key clear [provider]`.",
+                "Keys are kept in memory only and are never written to disk or echoed back.",
+            ]
+            await self._send_agent_text(session_id, "\n".join(lines))
+            return PromptResponse(stop_reason="end_turn")
+
+        first = args[0].strip()
+        if first.lower() in {"clear", "unset", "reset"}:
+            if len(args) > 1:
+                clear_provider = _normalize_provider(args[1])
+                if clear_provider is None:
+                    await self._send_agent_text(
+                        session_id,
+                        f"Unknown provider `{args[1]}`. Known providers: "
+                        f"{', '.join(f'`{p}`' for p in providers)}.",
+                    )
+                    return PromptResponse(stop_reason="end_turn")
+                state.api_keys.pop(clear_provider, None)
+                message = f"Cleared the `{clear_provider}` API key for this session."
+            else:
+                state.api_keys.clear()
+                message = "Cleared all session API keys."
+            state.updated_at = _utc_now_iso()
+            await self._send_update(
+                session_id, ConfigOptionUpdate(config_options=self._build_config_options(state))
+            )
+            await self._send_agent_text(session_id, message)
+            return PromptResponse(stop_reason="end_turn")
+
+        provider = _normalize_provider(first)
+        if provider is not None:
+            if len(args) < 2:
+                await self._send_agent_text(
+                    session_id,
+                    f"Usage: `/key {provider} <api-key>` (or `/key clear {provider}`).",
+                )
+                return PromptResponse(stop_reason="end_turn")
+            if len(args) > 2:
+                await self._send_agent_text(
+                    session_id,
+                    "Usage: `/key <provider> <api-key>` — quote the key if it contains spaces.",
+                )
+                return PromptResponse(stop_reason="end_turn")
+            key = args[1].strip()
+        else:
+            if len(args) != 1:
+                await self._send_agent_text(
+                    session_id,
+                    "Usage: `/key <provider> <api-key>`, `/key <api-key>`, or "
+                    "`/key clear [provider]`.",
+                )
+                return PromptResponse(stop_reason="end_turn")
+            provider = _provider_of(state.model_id or self._session.model_id)
+            key = first
+
+        if not key:
+            await self._send_agent_text(session_id, "API key cannot be empty.")
+            return PromptResponse(stop_reason="end_turn")
+
+        state.api_keys[provider] = key
+        state.updated_at = _utc_now_iso()
+        await self._send_update(
+            session_id, ConfigOptionUpdate(config_options=self._build_config_options(state))
+        )
+        await self._send_agent_text(
+            session_id,
+            f"Stored the `{provider}` API key for this session "
+            f"(in memory only; never written to disk or echoed back).",
         )
         return PromptResponse(stop_reason="end_turn")
 
@@ -864,14 +1181,20 @@ class SqwakvoxACPAgent:
         *,
         force_open: bool = False,
         show_preview: bool = False,
+        quiet_if_loaded: bool = False,
+        activate: bool = True,
     ) -> bool:
         if not force_open and source in self._session.loaded_documents:
-            self._session.activate(source)
-            state.title = self._session.active_document_name()
-            await self._send_agent_text(
-                session_id,
-                f"Activated already-loaded document `{self._session.active_document_name()}`.",
-            )
+            if activate:
+                self._session.activate(source)
+                state.title = self._session.active_document_name()
+            if not quiet_if_loaded:
+                active_name = self._session.active_document_name()
+                page_str = _format_page_range(self._session.page_info(source))
+                msg = f"Activated already-loaded **(active)** document `{active_name}`" + (
+                    f", {page_str}" if page_str else "."
+                )
+                await self._send_agent_text(session_id, msg)
             if show_preview:
                 await self._send_active_document(session_id, max_chars=OPEN_PREVIEW_CHARS)
             return True
@@ -898,11 +1221,9 @@ class SqwakvoxACPAgent:
         state.title = file_name
         page_str = _format_page_range(result.get("page_range") or {})
         summary = (
-            f"Loaded `{file_name}` (`{domain_id}`): "
+            f"Loaded **(active)** `{file_name}` (`{domain_id}`): "
             f"{result.get('table_count', 0)} table(s), "
-            f"{result.get('char_count', 0)} chars"
-            + (f", {page_str}" if page_str else "")
-            + "."
+            f"{result.get('char_count', 0)} chars" + (f", {page_str}" if page_str else ".")
         )
         await self._send_tool_done(session_id, tool_id, "completed", summary)
         await self._send_agent_text(session_id, summary)
@@ -931,9 +1252,17 @@ class SqwakvoxACPAgent:
             await self._send_agent_text(session_id, f"Seek failed: {err}")
             return PromptResponse(stop_reason="end_turn")
         page_str = _format_page_range(result.get("page_range") or {})
-        msg = f"Showing `{result.get('file_name', '')}` ({page_str or f'page {page}'})."
+        file_name = result.get("file_name", "")
+        msg = (
+            f"Showing **(active)** `{file_name}` — {page_str}"
+            if page_str
+            else f"Showing **(active)** `{file_name}` (page {page})."
+        )
         await self._send_tool_done(session_id, tool_id, "completed", msg)
-        await self._send_active_document(session_id, max_chars=DEFAULT_SHOW_CHARS)
+        if self._client_has_document_canvas:
+            await self._send_agent_text(session_id, msg)
+        else:
+            await self._send_active_document(session_id, max_chars=DEFAULT_SHOW_CHARS)
         return PromptResponse(stop_reason="end_turn")
 
     async def _run_load_more(
@@ -964,25 +1293,32 @@ class SqwakvoxACPAgent:
             return PromptResponse(stop_reason="end_turn")
         page_str = _format_page_range(result.get("page_range") or {})
         added = result.get("pages_added", 0)
-        msg = f"Loaded {added} page(s) ({direction}); now showing {page_str}."
+        active_name = self._session.active_document_name()
+        msg = (
+            f"Loaded {added} page(s) ({direction}) for **(active)** `{active_name}`"
+            f" — now showing {page_str}"
+            if page_str
+            else f"Loaded {added} page(s) ({direction})."
+        )
         await self._send_tool_done(session_id, tool_id, "completed", msg)
-
-        detail = self._session.document_detail(include_text=True)
-        full_md = str(detail.get("markdown") or "")
-        slice_md: str | None = None
-        if added and len(full_md) > prev_len:
-            norm_dir = direction.strip().lower()
-            if norm_dir in ("up", "prev", "previous", "backward", "before"):
-                slice_md = full_md[: len(full_md) - prev_len].strip()
-            else:
-                slice_md = full_md[prev_len:].strip()
-
         await self._send_agent_text(session_id, msg)
-        if slice_md:
-            content = _format_document_content(
-                detail, max_chars=DEFAULT_SHOW_CHARS, body_override=slice_md
-            )
-            await self._send_long_agent_text(session_id, f"\n\n{content}")
+
+        if not self._client_has_document_canvas:
+            detail = self._session.document_detail(include_text=True, include_rendered=False)
+            full_md = str(detail.get("markdown") or "")
+            slice_md: str | None = None
+            if added and len(full_md) > prev_len:
+                norm_dir = direction.strip().lower()
+                if norm_dir in ("up", "prev", "previous", "backward", "before"):
+                    slice_md = full_md[: len(full_md) - prev_len].strip()
+                else:
+                    slice_md = full_md[prev_len:].strip()
+
+            if slice_md:
+                content = _format_document_content(
+                    detail, max_chars=DEFAULT_SHOW_CHARS, body_override=slice_md
+                )
+                await self._send_long_agent_text(session_id, f"\n\n{content}")
         return PromptResponse(stop_reason="end_turn")
 
     async def _send_active_document(
@@ -993,16 +1329,14 @@ class SqwakvoxACPAgent:
         max_chars: int | None = DEFAULT_SHOW_CHARS,
     ) -> None:
         try:
-            detail = self._session.document_detail(include_text=True)
+            detail = self._session.document_detail(include_text=True, include_rendered=rendered)
         except Exception as exc:
             logger.debug("Could not read active document detail: %s", exc)
             return
         content = _format_document_content(detail, rendered=rendered, max_chars=max_chars)
         await self._send_long_agent_text(session_id, f"\n\n{content}")
 
-    async def _run_cross_validate(
-        self, session_id: str, state: _ACPSessionState
-    ) -> PromptResponse:
+    async def _run_cross_validate(self, session_id: str, state: _ACPSessionState) -> PromptResponse:
         if not self._session.active_source():
             await self._send_agent_text(session_id, "No active document loaded.")
             return PromptResponse(stop_reason="end_turn")
@@ -1030,7 +1364,13 @@ class SqwakvoxACPAgent:
     async def _run_ask(
         self, session_id: str, state: _ACPSessionState, query: str
     ) -> PromptResponse:
-        job = self._session.ask(query)
+        model_id = state.model_id or self._session.model_id
+        job = self._session.ask(
+            query,
+            model_id=model_id,
+            api_key=state.api_keys.get(_provider_of(model_id), ""),
+            remember=False,
+        )
         result, cancelled = await self._await_job_with_events(
             session_id, state, job, forward_chat=True
         )

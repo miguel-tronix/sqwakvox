@@ -276,9 +276,10 @@ Configure it as a custom ACP agent in Orca or Zed using:
 
 Capabilities exposed over ACP:
 
-- **Domain & model pickers**: Session modes and config options map to the registered expert domains (`financial`, `swe`) and LLM models.
+- **Domain & model pickers**: Session modes and config options map to the registered expert domains (`financial`, `swe`) and LLM models. Choosing a model in the client's picker (or `/model <provider:model>`) applies to that ACP session.
+- **Per-session API keys**: `/key <provider> <api-key>` stores a provider key in memory for the current ACP session, and `/key <api-key>` uses the current model's provider. `/key` lists key status, and `/key clear [provider]` removes keys. Keys are never written to disk or echoed back. Prefer the launch-time environment variables for unattended deployments; some ACP clients keep the prompt text in their own transcript.
 - **File attachments**: Attach local PDF, EPUB, or Markdown files (`@file` / resource blocks) to ingest and activate them automatically with live tool-call progress cards.
-- **Slash commands**: `/open`, `/show` (`full` / `rendered`), `/docs`, `/switch`, `/close`, `/page`, `/more`, `/validate`, `/search`, `/skills`, `/clear`, `/status`, and `/help`.
+- **Slash commands**: `/open`, `/show` (`full` / `rendered`), `/docs`, `/switch`, `/close`, `/page`, `/more`, `/validate`, `/search`, `/skills`, `/clear`, `/model`, `/key`, `/status`, and `/help`.
 - **Live updates & cancellation**: Progress and guardrail notices stream as thought chunks, answers stream as message chunks, and `session/cancel` revokes the active `DocSession` job cleanly.
 
 ### Keybindings

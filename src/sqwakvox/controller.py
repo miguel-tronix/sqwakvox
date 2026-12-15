@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import gc
 import logging
+import os
+import threading
 import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
@@ -139,27 +141,77 @@ class AppController:
         """
         self._converter = converter
         self._no_ocr_converter: DocumentConverter | None = None
+        self._converter_lock = threading.Lock()
         # A converter handed in explicitly (tests, custom pipelines) is used
         # verbatim: honouring the OCR-skip toggle would silently swap it for a
         # real Docling instance and run the slow path the caller opted out of.
         self._converter_injected = converter is not None
 
+    @staticmethod
+    def _build_pdf_converter(*, do_ocr: bool) -> DocumentConverter:
+        """Construct a :class:`DocumentConverter` tuned for responsive local CPU inference.
+
+        Defaults to ``TableFormerMode.FAST`` (~5.5x faster than ``ACCURATE`` on
+        CPU while still extracting structured financial tables), a 50 ms pipeline
+        stage polling interval (down from Docling's 500 ms default), and a
+        per-worker thread budget sized against ``SQWAKVOX_DOCLING_CONCURRENCY``
+        to avoid OpenMP oversubscription across prefork workers.
+        """
+        from docling.datamodel.accelerator_options import AcceleratorOptions
+        from docling.datamodel.base_models import InputFormat
+        from docling.datamodel.pipeline_options import (
+            PdfPipelineOptions,
+            TableFormerMode,
+            TableStructureOptions,
+        )
+        from docling.document_converter import DocumentConverter, PdfFormatOption
+
+        pipeline_options = PdfPipelineOptions()
+        pipeline_options.do_ocr = do_ocr
+        pipeline_options.batch_polling_interval_seconds = 0.05
+
+        table_mode = os.environ.get("SQWAKVOX_DOCLING_TABLE_MODE", "fast").strip().lower()
+        pipeline_options.table_structure_options = TableStructureOptions(
+            mode=TableFormerMode.ACCURATE if table_mode == "accurate" else TableFormerMode.FAST
+        )
+
+        raw_threads = os.environ.get("SQWAKVOX_DOCLING_THREADS", "").strip()
+        if raw_threads.isdigit() and int(raw_threads) > 0:
+            num_threads = int(raw_threads)
+        else:
+            logical_cpus = os.cpu_count() or 2
+            default_concurrency = 1 if logical_cpus <= 4 else 2
+            try:
+                concurrency = max(
+                    1,
+                    int(os.environ.get("SQWAKVOX_DOCLING_CONCURRENCY", str(default_concurrency))),
+                )
+            except ValueError:
+                concurrency = default_concurrency
+            num_threads = max(1, logical_cpus // concurrency)
+        pipeline_options.accelerator_options = AcceleratorOptions(num_threads=num_threads)
+
+        return DocumentConverter(
+            format_options={InputFormat.PDF: PdfFormatOption(pipeline_options=pipeline_options)}
+        )
+
     @property
     def converter(self) -> DocumentConverter:
         """The Docling converter, constructed on first use."""
         if self._converter is None:
-            # Imported lazily so processes that never parse a document (the
-            # per-tab agent workers) don't even load the docling package.
-            from docling.document_converter import DocumentConverter
-
-            self._converter = DocumentConverter()
+            with self._converter_lock:
+                if self._converter is None:
+                    # Imported lazily so processes that never parse a document
+                    # (per-tab agent workers) never load the docling package.
+                    self._converter = self._build_pdf_converter(do_ocr=True)
         return self._converter
 
     @converter.setter
     def converter(self, value: DocumentConverter) -> None:
         """Allow injecting a converter (tests / custom pipelines)."""
-        self._converter = value
-        self._converter_injected = True
+        with self._converter_lock:
+            self._converter = value
+            self._converter_injected = True
 
     @property
     def no_ocr_converter(self) -> DocumentConverter:
@@ -172,15 +224,9 @@ class AppController:
         ingestion never pays to construct it, and vice versa.
         """
         if self._no_ocr_converter is None:
-            from docling.datamodel.base_models import InputFormat
-            from docling.datamodel.pipeline_options import PdfPipelineOptions
-            from docling.document_converter import DocumentConverter, PdfFormatOption
-
-            pipeline_options = PdfPipelineOptions()
-            pipeline_options.do_ocr = False
-            self._no_ocr_converter = DocumentConverter(
-                format_options={InputFormat.PDF: PdfFormatOption(pipeline_options=pipeline_options)}
-            )
+            with self._converter_lock:
+                if self._no_ocr_converter is None:
+                    self._no_ocr_converter = self._build_pdf_converter(do_ocr=False)
         return self._no_ocr_converter
 
     def convert_document(
@@ -291,7 +337,10 @@ class AppController:
                         rows = []
                         if hasattr(tbl, "export_to_dataframe"):
                             try:
-                                df = tbl.export_to_dataframe()
+                                try:
+                                    df = tbl.export_to_dataframe(doc=result.document)
+                                except TypeError:
+                                    df = tbl.export_to_dataframe()
                                 headers = [str(col) for col in df.columns]
                                 rows = [[str(val) for val in r] for r in df.values.tolist()]
                             except Exception:
@@ -417,6 +466,189 @@ class AppController:
                         duration, {"status": "failure", "domain": domain_id}
                     )
                 raise
+
+    @staticmethod
+    def _format_fast_pdf_page(page_num: int, raw_text: str) -> str:
+        """Normalize raw pypdfium2 page text into heading-delimited markdown."""
+        normalized = raw_text.replace("\r\n", "\n").replace("\r", "\n")
+        lines = [line.rstrip() for line in normalized.split("\n")]
+        cleaned: list[str] = []
+        blank_run = 0
+        for line in lines:
+            if not line.strip():
+                blank_run += 1
+                if blank_run <= 1 and cleaned:
+                    cleaned.append("")
+            else:
+                blank_run = 0
+                cleaned.append(line)
+        while cleaned and not cleaned[-1]:
+            cleaned.pop()
+        if not cleaned:
+            return ""
+        body = "\n".join(cleaned)
+        return f"## Page {page_num}\n\n{body}"
+
+    def convert_pdf_text_fast(
+        self,
+        source: str,
+        is_cancelled: Callable[[], bool],
+        domain_id: str = "swe",
+        page_range: tuple[int, int] | None = None,
+    ) -> StructuredDocument | None:
+        """Fast pypdfium2 text-layer extraction for non-table PDF domains (e.g. SWE).
+
+        Born-digital technical PDFs (books, RFCs, papers) already carry clean
+        extractable text and do not use ``StructuredDocument.tables`` in SWE
+        mode.  Reading the requested slice directly via ``pypdfium2`` takes
+        tens of milliseconds instead of minutes of CPU vision-model inference,
+        while scanned PDFs (or image-only slices) fall back to Docling OCR.
+        """
+        if self._converter_injected or not pdf_has_text_layer(source):
+            return self.convert_document(
+                source, is_cancelled, domain_id=domain_id, page_range=page_range
+            )
+
+        tm = get_telemetry()
+        start_time = time.monotonic()
+        normalized_range: tuple[int, int] | None = (
+            (int(page_range[0]), int(page_range[1])) if page_range is not None else None
+        )
+        range_label = (
+            f"{normalized_range[0]}-{normalized_range[1]}"
+            if normalized_range is not None
+            else "all"
+        )
+        with trace_span(
+            "sqwakvox.document.convert",
+            {
+                "source": source,
+                "page_range": range_label,
+                "domain_id": domain_id,
+                "fast_pdf": True,
+            },
+        ) as span:
+            span.set_attribute("ocr_skipped", True)
+            from sqwakvox import storage
+
+            cache_dir = storage.docling_cache_dir()
+            cache_key: str | None = None
+            source_path = Path(source)
+            if cache_dir is not None and source_path.is_file():
+                try:
+                    cache_key = storage.docling_cache_key(
+                        source_path,
+                        domain_id=domain_id,
+                        page_range=normalized_range,
+                        skip_ocr=True,
+                    )
+                except OSError as exc:
+                    logger.debug("Skipping fast PDF cache key for %s: %s", source, exc)
+
+            if cache_dir is not None and cache_key is not None:
+                cached_payload = storage.load_cached_document(cache_dir, cache_key)
+                if cached_payload is not None:
+                    try:
+                        cached_doc = StructuredDocument.model_validate(cached_payload)
+                        duration = time.monotonic() - start_time
+                        span.set_attribute("cache_hit", True)
+                        span.set_attribute("file_name", cached_doc.file_name)
+                        span.set_attribute("tables_count", len(cached_doc.tables))
+                        span.set_attribute("markdown_length", len(cached_doc.raw_markdown or ""))
+                        span.set_attribute("duration_sec", duration)
+                        if tm.doc_ingest_counter:
+                            tm.doc_ingest_counter.add(
+                                1, {"status": "cache_hit", "domain": domain_id}
+                            )
+                        if tm.doc_ingest_duration:
+                            tm.doc_ingest_duration.record(
+                                duration, {"status": "cache_hit", "domain": domain_id}
+                            )
+                        return cached_doc
+                    except Exception as exc:
+                        logger.debug("Invalid cached fast-PDF entry %s: %s", cache_key, exc)
+
+            span.set_attribute("cache_hit", False)
+            try:
+                with pdfium.PdfDocument(source) as pdf:
+                    total_pages = len(pdf)
+                    if normalized_range is not None:
+                        start_p = max(1, normalized_range[0])
+                        end_p = min(total_pages, normalized_range[1])
+                    else:
+                        start_p = 1
+                        end_p = total_pages
+
+                    if start_p > total_pages or end_p < start_p:
+                        pages_in_batch = 0
+                        parts: list[str] = []
+                    else:
+                        pages_in_batch = end_p - start_p + 1
+                        parts = []
+                        for page_num in range(start_p, end_p + 1):
+                            if is_cancelled():
+                                span.set_attribute("cancelled", True)
+                                if tm.doc_ingest_counter:
+                                    tm.doc_ingest_counter.add(
+                                        1, {"status": "cancelled", "domain": domain_id}
+                                    )
+                                return None
+                            textpage = pdf[page_num - 1].get_textpage()
+                            try:
+                                raw_text = textpage.get_text_range()
+                            finally:
+                                textpage.close()
+                            formatted = self._format_fast_pdf_page(page_num, raw_text)
+                            if formatted:
+                                parts.append(formatted)
+            except Exception as exc:
+                logger.warning(
+                    "Fast PDF extraction failed for %s (%s); falling back to Docling",
+                    source,
+                    exc,
+                )
+                return self.convert_document(
+                    source, is_cancelled, domain_id=domain_id, page_range=page_range
+                )
+
+            # If a non-empty page slice yielded zero extractable text (e.g. a
+            # scanned appendix inside a hybrid PDF), fall back to Docling.
+            if pages_in_batch > 0 and not parts:
+                return self.convert_document(
+                    source, is_cancelled, domain_id=domain_id, page_range=page_range
+                )
+
+            doc_md = "\n\n".join(parts)
+            doc_name = Path(source).name if "/" in source or "\\" in source else source
+            doc = StructuredDocument(
+                file_name=doc_name,
+                raw_markdown=doc_md,
+                tables=[],
+                metadata={
+                    "domain_id": domain_id,
+                    "page_range": list(normalized_range) if normalized_range is not None else None,
+                    "total_pages": total_pages,
+                    "pages_in_batch": pages_in_batch,
+                    "fast_pdf": True,
+                },
+            )
+            if cache_dir is not None and cache_key is not None:
+                storage.save_cached_document(cache_dir, cache_key, doc.model_dump())
+
+            duration = time.monotonic() - start_time
+            span.set_attribute("file_name", doc_name)
+            span.set_attribute("tables_count", 0)
+            span.set_attribute("markdown_length", len(doc_md))
+            span.set_attribute("duration_sec", duration)
+            if tm.doc_ingest_counter:
+                tm.doc_ingest_counter.add(1, {"status": "success", "domain": domain_id})
+            if tm.doc_ingest_duration:
+                tm.doc_ingest_duration.record(duration, {"status": "success", "domain": domain_id})
+            if tm.doc_markdown_length:
+                tm.doc_markdown_length.record(len(doc_md))
+            if tm.doc_tables_count:
+                tm.doc_tables_count.record(0)
+            return doc
 
     def convert_html_string(
         self,

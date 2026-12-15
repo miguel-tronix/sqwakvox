@@ -24,9 +24,7 @@ def test_extract_message_embedded_json() -> None:
 
 def test_extract_message_multiline() -> None:
     error_str = (
-        "Traceback (most recent call last):\n"
-        "  File 'xyz'\n"
-        "RuntimeError: Something went wrong"
+        "Traceback (most recent call last):\n  File 'xyz'\nRuntimeError: Something went wrong"
     )
     assert extract_message(error_str) == "RuntimeError: Something went wrong"
 
@@ -40,14 +38,10 @@ def test_app_controller_build_financial_data_store() -> None:
         tables=[
             TableData(
                 headers=["Label", "Value"],
-                rows=[
-                    ["Revenue", "$1,000.50"],
-                    ["Growth", "15%"],
-                    ["Invalid", "N/A"]
-                ],
-                title="Financials"
+                rows=[["Revenue", "$1,000.50"], ["Growth", "15%"], ["Invalid", "N/A"]],
+                title="Financials",
             )
-        ]
+        ],
     )
 
     data_store = controller.build_financial_data_store(doc)
@@ -71,9 +65,9 @@ def test_app_controller_cross_validate() -> None:
                 rows=[
                     ["$100", "$200", "$300", "$600"],
                 ],
-                title="Financials"
+                title="Financials",
             )
-        ]
+        ],
     )
 
     # Mock FinancialRuleEngine.verify_column_sum
@@ -100,10 +94,10 @@ def test_app_controller_cross_validate() -> None:
                 rows=[
                     ["100"],
                     ["150"],
-                    ["250"], # expected
-                ]
+                    ["250"],  # expected
+                ],
             )
-        ]
+        ],
     )
 
     with patch(
@@ -149,7 +143,7 @@ def test_app_controller_execute_agent_success(
         user_query="Hello",
         doc_context="Context",
         active_document_name="doc.md",
-        data_store={}
+        data_store={},
     )
 
     assert result.success is True
@@ -188,7 +182,7 @@ def test_app_controller_execute_agent_blocked(
         user_query="Evil query",
         doc_context="Context",
         active_document_name="doc.md",
-        data_store={}
+        data_store={},
     )
 
     assert result.is_blocked is True
@@ -225,7 +219,7 @@ def test_app_controller_execute_agent_with_mcp(
         doc_context="Context",
         active_document_name="doc.md",
         data_store={},
-        mcp_servers=mcp_servers
+        mcp_servers=mcp_servers,
     )
 
     assert result.success is True
@@ -261,4 +255,3 @@ def test_convert_document_timeout_unwraps_soft_time_limit() -> None:
 
     with pytest.raises(SoftTimeLimitExceeded):
         controller.convert_document("doc.pdf", is_cancelled)
-
