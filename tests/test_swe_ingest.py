@@ -296,8 +296,8 @@ def test_swe_pdf_convert_uses_fast_text_layer_without_docling(
     assert "## Page 1" in doc.raw_markdown
     assert "Chapter 1: Fast SWE PDF" in doc.raw_markdown
     assert "Page two code example" not in doc.raw_markdown
-    assert "<h2>Page 1</h2>" in doc.raw_html
-    assert "Chapter 1: Fast SWE PDF" in doc.raw_html
+    assert '<header class="page-label">Page 1</header>' in doc.raw_html
+    assert "<h3>Chapter 1: Fast SWE PDF</h3>" in doc.raw_html
 
 
 def test_epub_convert_populates_clean_raw_html(
@@ -348,3 +348,55 @@ def test_epub_convert_populates_clean_raw_html(
     assert "<p>Hello <b>EPUB</b></p>" in doc.raw_html
     assert "<script>" not in doc.raw_html
     assert "<style>" not in doc.raw_html
+
+
+def test_epub_convert_inlines_relative_images(tmp_path) -> None:
+    import base64
+    import zipfile
+
+    class _StubCtrl:
+        def convert_html_string(self, _content: str, **_kwargs: object) -> str:
+            return "Chapter 1"
+
+    png_bytes = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    )
+    epub_path = tmp_path / "img_book.epub"
+    container_xml = (
+        '<?xml version="1.0"?>'
+        '<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+        "<rootfiles>"
+        '<rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>'
+        "</rootfiles>"
+        "</container>"
+    )
+    opf_xml = (
+        '<?xml version="1.0" encoding="utf-8"?>'
+        '<package xmlns="http://www.idpf.org/2007/opf" version="2.0">'
+        '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">'
+        "<dc:title>Img Book</dc:title>"
+        "</metadata>"
+        "<manifest>"
+        '<item id="ch1" href="text/ch1.xhtml" media-type="application/xhtml+xml"/>'
+        '<item id="fig1" href="images/fig1.png" media-type="image/png"/>'
+        "</manifest>"
+        '<spine><itemref idref="ch1"/></spine>'
+        "</package>"
+    )
+    ch1_xhtml = (
+        '<?xml version="1.0" encoding="utf-8"?>'
+        '<html xmlns="http://www.w3.org/1999/xhtml">'
+        '<body><h1>Chapter 1</h1><p><img src="../images/fig1.png" alt="Fig 1"/></p></body>'
+        "</html>"
+    )
+    with zipfile.ZipFile(epub_path, "w") as zf:
+        zf.writestr("META-INF/container.xml", container_xml)
+        zf.writestr("OEBPS/content.opf", opf_xml)
+        zf.writestr("OEBPS/text/ch1.xhtml", ch1_xhtml)
+        zf.writestr("OEBPS/images/fig1.png", png_bytes)
+
+    plan = build_ingest_plan(str(epub_path))
+    doc = convert(_StubCtrl(), str(epub_path), plan, lambda: False)
+    assert doc is not None
+    expected_b64 = base64.b64encode(png_bytes).decode("ascii")
+    assert f"data:image/png;base64,{expected_b64}" in doc.raw_html

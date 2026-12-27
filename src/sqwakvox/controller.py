@@ -4,6 +4,7 @@ import gc
 import html
 import logging
 import os
+import re
 import threading
 import time
 from collections.abc import Callable, Mapping
@@ -495,20 +496,63 @@ class AppController:
         return f"## Page {page_num}\n\n{body}"
 
     @staticmethod
+    def _is_code_line(line: str) -> bool:
+        stripped = line.strip()
+        if not stripped:
+            return False
+        if line.startswith(("    ", "\t")):
+            return True
+        if stripped.startswith(
+            (
+                ">>> ", "$ ", "fn ", "def ", "class ", "import ",
+                "from ", "use ", "let ", "pub ", "async ",
+            )
+        ):
+            return True
+        return stripped.endswith(("{", "}", ");", "]:")) or bool(
+            re.match(r"^[a-zA-Z_][\w.]*\([^)]*\)\s*;?$", stripped)
+        )
+
+    @staticmethod
     def _format_fast_pdf_page_html(page_num: int, raw_text: str) -> str:
-        """Format raw pypdfium2 page text into clean HTML paragraphs."""
+        """Format raw pypdfium2 page text into semantic HTML page cards."""
         md = AppController._format_fast_pdf_page(page_num, raw_text)
         if not md:
             return ""
         prefix = f"## Page {page_num}\n\n"
         body = md[len(prefix) :] if md.startswith(prefix) else md
-        paragraphs = [
-            "<p>" + "<br />\n".join(html.escape(line) for line in block.splitlines()) + "</p>"
-            for block in body.split("\n\n")
-            if block.strip()
-        ]
-        body_html = "\n".join(paragraphs)
-        return f'<section class="pdf-page"><h2>Page {page_num}</h2>\n{body_html}</section>'
+
+        html_blocks: list[str] = []
+        for block in body.split("\n\n"):
+            lines = [ln for ln in block.splitlines() if ln.strip()]
+            if not lines:
+                continue
+            first = lines[0].strip()
+            if len(lines) == 1 and re.match(
+                r"^(Chapter|Part|Section|Appendix)\s+[A-Z0-9ivxIVX]+[:.\s]", first
+            ):
+                html_blocks.append(f"<h3>{html.escape(first)}</h3>")
+                continue
+            if len(lines) == 1 and re.match(r"^\d+(?:\.\d+)+\s+\S.{2,80}$", first):
+                html_blocks.append(f"<h4>{html.escape(first)}</h4>")
+                continue
+
+            code_count = sum(1 for ln in lines if AppController._is_code_line(ln))
+            if code_count >= max(1, (len(lines) + 1) // 2) and (
+                len(lines) > 1 or AppController._is_code_line(lines[0])
+            ):
+                code_text = html.escape("\n".join(lines))
+                html_blocks.append(f"<pre><code>{code_text}</code></pre>")
+            else:
+                joined = "<br />\n".join(html.escape(ln) for ln in lines)
+                html_blocks.append(f"<p>{joined}</p>")
+
+        body_html = "\n".join(html_blocks)
+        return (
+            f'<article class="pdf-page">'
+            f'<header class="page-label">Page {page_num}</header>\n'
+            f"{body_html}</article>"
+        )
 
     def convert_pdf_text_fast(
         self,
