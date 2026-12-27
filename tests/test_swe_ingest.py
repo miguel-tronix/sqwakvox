@@ -296,3 +296,55 @@ def test_swe_pdf_convert_uses_fast_text_layer_without_docling(
     assert "## Page 1" in doc.raw_markdown
     assert "Chapter 1: Fast SWE PDF" in doc.raw_markdown
     assert "Page two code example" not in doc.raw_markdown
+    assert "<h2>Page 1</h2>" in doc.raw_html
+    assert "Chapter 1: Fast SWE PDF" in doc.raw_html
+
+
+def test_epub_convert_populates_clean_raw_html(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """EPUB conversion preserves chapter HTML (with scripts/styles stripped)."""
+    import sys
+    from types import SimpleNamespace
+
+    class _Item:
+        def __init__(self, name: str, body: str) -> None:
+            self._name = name
+            self._body = body
+
+        def get_name(self) -> str:
+            return self._name
+
+        def get_content(self) -> bytes:
+            return self._body.encode("utf-8")
+
+    class _Book:
+        def get_items_of_type(self, _kind: object) -> list[_Item]:
+            return [
+                _Item(
+                    "ch1.xhtml",
+                    "<html><head><title>Intro</title><style>body{color:red}</style></head>"
+                    "<body><script>alert(1)</script><p>Hello <b>EPUB</b></p></body></html>",
+                )
+            ]
+
+    fake_ebooklib = SimpleNamespace(
+        ITEM_DOCUMENT=1,
+        epub=SimpleNamespace(read_epub=lambda _src: _Book()),
+    )
+    monkeypatch.setitem(sys.modules, "ebooklib", fake_ebooklib)
+
+    class _StubCtrl:
+        def convert_html_string(self, _content: str, **_kwargs: object) -> str:
+            return "Hello **EPUB**"
+
+    epub_path = tmp_path / "book.epub"
+    epub_path.write_bytes(b"zip")
+    plan = build_ingest_plan(str(epub_path))
+    doc = convert(_StubCtrl(), str(epub_path), plan, lambda: False)
+
+    assert doc is not None
+    assert "<h2>Intro</h2>" in doc.raw_html
+    assert "<p>Hello <b>EPUB</b></p>" in doc.raw_html
+    assert "<script>" not in doc.raw_html
+    assert "<style>" not in doc.raw_html

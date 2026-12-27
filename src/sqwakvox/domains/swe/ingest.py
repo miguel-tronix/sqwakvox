@@ -15,6 +15,7 @@ worker and reassembles multi-part sources itself.
 
 from __future__ import annotations
 
+import html
 import logging
 import os
 import re
@@ -124,6 +125,19 @@ def convert(
     return doc
 
 
+def _extract_clean_body(raw_html: str) -> str:
+    """Extract ``<body>`` contents and strip embedded scripts/styles."""
+    match = re.search(r"<body[^>]*>(.*)</body>", raw_html, flags=re.IGNORECASE | re.DOTALL)
+    body = match.group(1) if match else raw_html
+    body = re.sub(
+        r"<(script|style)\b[^>]*>.*?</\1>",
+        "",
+        body,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    return body.strip()
+
+
 def _convert_site(
     controller: Any,
     root_url: str,
@@ -133,6 +147,7 @@ def _convert_site(
     """Convert every crawled page (single-URL Docling fetch) and concatenate."""
     pages = plan.inputs
     parts: list[str] = []
+    html_parts: list[str] = []
     toc: list[str] = []
     converted = 0
     for url in pages:
@@ -145,6 +160,15 @@ def _convert_site(
         title = _page_title(page_doc)
         toc.append(title)
         parts.append(f"## {title}\n\nURL: {url}\n\n{page_doc.raw_markdown}")
+        if page_doc.raw_html:
+            body = _extract_clean_body(page_doc.raw_html)
+            if body:
+                safe_title = html.escape(title)
+                safe_url = html.escape(url, quote=True)
+                html_parts.append(
+                    f'<section class="site-page"><h2>{safe_title}</h2>'
+                    f'<p><a href="{safe_url}">{safe_url}</a></p>\n{body}</section>'
+                )
         converted += 1
         if converted < len(pages) and converted % 5 == 0:
             time.sleep(SITE_PAGE_DELAY)
@@ -154,6 +178,7 @@ def _convert_site(
     return StructuredDocument(
         file_name=f"{host} (docs)",
         raw_markdown="\n\n".join(parts),
+        raw_html="\n<hr />\n".join(html_parts),
         tables=[],
         metadata={
             "source_type": "site",
@@ -183,7 +208,7 @@ def _convert_epub(controller: Any, source: str, is_cancelled: Any) -> Structured
     from ebooklib import ITEM_DOCUMENT, epub  # type: ignore[import-untyped]
 
     book = epub.read_epub(source)
-    chapters: list[tuple[str, str]] = []
+    chapters: list[tuple[str, str, str]] = []
     seen: set[str] = set()
     for item in book.get_items_of_type(ITEM_DOCUMENT):
         if is_cancelled():
@@ -198,16 +223,23 @@ def _convert_epub(controller: Any, source: str, is_cancelled: Any) -> Structured
         )
         if not md.strip():
             continue
-        chapters.append((title, md))
+        chapter_body = _extract_clean_body(content)
+        chapters.append((title, md, chapter_body))
 
     if not chapters:
         raise ValueError(f"No readable chapters found in EPUB: {source}")
 
-    toc = [title for title, _md in chapters]
-    parts = [f"## {title}\n\n{md}" for title, md in chapters]
+    toc = [title for title, _md, _html in chapters]
+    parts = [f"## {title}\n\n{md}" for title, md, _html in chapters]
+    html_parts = [
+        f'<section class="epub-chapter"><h2>{html.escape(title)}</h2>\n{body}</section>'
+        for title, _md, body in chapters
+        if body
+    ]
     return StructuredDocument(
         file_name=Path(source).name,
         raw_markdown="\n\n".join(parts),
+        raw_html="\n<hr />\n".join(html_parts),
         tables=[],
         metadata={
             "source_type": "epub",
