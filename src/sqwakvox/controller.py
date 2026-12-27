@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import gc
+import html
 import logging
 import os
 import threading
@@ -328,6 +329,9 @@ class AppController:
                 logger.info("Docling layout conversion complete. Processing tables...")
 
                 doc_md = result.document.export_to_markdown()
+                raw_html_fn = getattr(result.document, "export_to_html", None)
+                raw_html_val = raw_html_fn() if callable(raw_html_fn) else ""
+                doc_html = raw_html_val if isinstance(raw_html_val, str) else ""
                 doc_name = Path(source).name if "/" in source or "\\" in source else source
 
                 tables: list[TableData] = []
@@ -407,6 +411,7 @@ class AppController:
                 doc = StructuredDocument(
                     file_name=doc_name,
                     raw_markdown=doc_md,
+                    raw_html=doc_html,
                     tables=tables,
                     metadata={
                         "domain_id": domain_id,
@@ -488,6 +493,22 @@ class AppController:
             return ""
         body = "\n".join(cleaned)
         return f"## Page {page_num}\n\n{body}"
+
+    @staticmethod
+    def _format_fast_pdf_page_html(page_num: int, raw_text: str) -> str:
+        """Format raw pypdfium2 page text into clean HTML paragraphs."""
+        md = AppController._format_fast_pdf_page(page_num, raw_text)
+        if not md:
+            return ""
+        prefix = f"## Page {page_num}\n\n"
+        body = md[len(prefix) :] if md.startswith(prefix) else md
+        paragraphs = [
+            "<p>" + "<br />\n".join(html.escape(line) for line in block.splitlines()) + "</p>"
+            for block in body.split("\n\n")
+            if block.strip()
+        ]
+        body_html = "\n".join(paragraphs)
+        return f'<section class="pdf-page"><h2>Page {page_num}</h2>\n{body_html}</section>'
 
     def convert_pdf_text_fast(
         self,
@@ -582,9 +603,11 @@ class AppController:
                     if start_p > total_pages or end_p < start_p:
                         pages_in_batch = 0
                         parts: list[str] = []
+                        html_parts: list[str] = []
                     else:
                         pages_in_batch = end_p - start_p + 1
                         parts = []
+                        html_parts = []
                         for page_num in range(start_p, end_p + 1):
                             if is_cancelled():
                                 span.set_attribute("cancelled", True)
@@ -601,6 +624,9 @@ class AppController:
                             formatted = self._format_fast_pdf_page(page_num, raw_text)
                             if formatted:
                                 parts.append(formatted)
+                                html_page = self._format_fast_pdf_page_html(page_num, raw_text)
+                                if html_page:
+                                    html_parts.append(html_page)
             except Exception as exc:
                 logger.warning(
                     "Fast PDF extraction failed for %s (%s); falling back to Docling",
@@ -619,10 +645,12 @@ class AppController:
                 )
 
             doc_md = "\n\n".join(parts)
+            doc_html = "\n<hr />\n".join(html_parts)
             doc_name = Path(source).name if "/" in source or "\\" in source else source
             doc = StructuredDocument(
                 file_name=doc_name,
                 raw_markdown=doc_md,
+                raw_html=doc_html,
                 tables=[],
                 metadata={
                     "domain_id": domain_id,

@@ -259,3 +259,27 @@ def test_structured_falls_back_to_a_result_wrapper() -> None:
 
     result = SimpleNamespace(content=[_Item()])
     assert _structured(result) == {"result": "plain text answer"}
+
+
+def test_document_detail_exposes_raw_html_and_joins_slices(session: DocSession) -> None:
+    from sqwakvox.doc_session import _join_html_slices
+    from sqwakvox.models import StructuredDocument
+
+    doc = StructuredDocument(
+        file_name="report.pdf",
+        raw_markdown="# Revenue",
+        raw_html="<html><body><h1>Revenue</h1></body></html>",
+    )
+    session._register_document("report.pdf", doc, "financial")
+    session.activate("report.pdf")
+
+    detail = session.document_detail("report.pdf", include_text=True)
+    assert detail["html"] == "<html><body><h1>Revenue</h1></body></html>"
+
+    joined = _join_html_slices(
+        "<html><body><p>Page 1</p></body></html>",
+        "<html><body><p>Page 2</p></body></html>",
+    )
+    assert "<p>Page 1</p>" in joined
+    assert "<p>Page 2</p>" in joined
+    assert "<hr />" in joined
