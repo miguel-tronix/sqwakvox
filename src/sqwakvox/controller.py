@@ -171,6 +171,16 @@ class AppController:
         pipeline_options = PdfPipelineOptions()
         pipeline_options.do_ocr = do_ocr
         pipeline_options.batch_polling_interval_seconds = 0.05
+        images_enabled = os.environ.get("SQWAKVOX_DOCLING_IMAGES", "1").strip().lower() not in (
+            "0",
+            "false",
+            "no",
+            "off",
+            "none",
+        )
+        pipeline_options.generate_picture_images = images_enabled
+        if images_enabled:
+            pipeline_options.images_scale = 1.0
 
         table_mode = os.environ.get("SQWAKVOX_DOCLING_TABLE_MODE", "fast").strip().lower()
         pipeline_options.table_structure_options = TableStructureOptions(
@@ -331,7 +341,14 @@ class AppController:
 
                 doc_md = result.document.export_to_markdown()
                 raw_html_fn = getattr(result.document, "export_to_html", None)
-                raw_html_val = raw_html_fn() if callable(raw_html_fn) else ""
+                raw_html_val: Any = ""
+                if callable(raw_html_fn):
+                    try:
+                        from docling_core.types.doc.base import ImageRefMode
+
+                        raw_html_val = raw_html_fn(image_mode=ImageRefMode.EMBEDDED)
+                    except (ImportError, TypeError):
+                        raw_html_val = raw_html_fn()
                 doc_html = raw_html_val if isinstance(raw_html_val, str) else ""
                 doc_name = Path(source).name if "/" in source or "\\" in source else source
 

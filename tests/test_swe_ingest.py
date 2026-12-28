@@ -276,6 +276,7 @@ def test_swe_pdf_convert_uses_fast_text_layer_without_docling(
     from sqwakvox.controller import AppController
 
     monkeypatch.setenv("SQWAKVOX_DOCLING_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setenv("SQWAKVOX_SWE_FAST_PDF", "1")
     pdf_path = tmp_path / "cookbook.pdf"
     _write_two_page_digital_pdf(pdf_path)
 

@@ -107,12 +107,11 @@ def convert(
         return _convert_epub(controller, source, is_cancelled)
     if plan.kind == "site":
         return _convert_site(controller, source, plan, is_cancelled)
-    fast_pdf_enabled = os.environ.get("SQWAKVOX_SWE_FAST_PDF", "1").strip().lower() not in (
-        "0",
-        "false",
-        "no",
-        "off",
-        "none",
+    fast_pdf_enabled = os.environ.get("SQWAKVOX_SWE_FAST_PDF", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
     )
     fast_pdf_fn = getattr(controller, "convert_pdf_text_fast", None)
     if plan.metadata.get("source_type") == "pdf" and fast_pdf_enabled and callable(fast_pdf_fn):
