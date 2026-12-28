@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import contextlib
 import importlib.metadata
 import logging
@@ -34,6 +35,7 @@ import os
 import re
 import shlex
 import sys
+import urllib.request
 import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -182,6 +184,62 @@ DEFAULT_SHOW_CHARS = 12_000
 OPEN_PREVIEW_CHARS = 4_000
 #: Maximum characters emitted per ``AgentMessageChunk`` notification.
 STREAM_CHUNK_CHARS = 8_000
+
+#: Markdown image syntax for remote images returned by tools (e.g. charts).
+_MARKDOWN_IMAGE_RE = re.compile(r"!\[([^\]\n]*)\]\((https?://[^)\s]+)\)")
+#: Refuse remote images larger than this many bytes.
+MAX_IMAGE_BYTES = 12 * 1024 * 1024
+#: Network timeout when fetching a remote image for ACP display.
+IMAGE_FETCH_TIMEOUT_SECS = 15.0
+_IMAGE_MIME_TYPES = {"image/png", "image/jpeg", "image/gif", "image/webp"}
+
+
+def _sniff_image_mime(data: bytes) -> str | None:
+    """Detect common raster image formats from magic bytes."""
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+def _fetch_image_sync(url: str) -> tuple[bytes, str] | None:
+    """Fetch a remote image and return ``(bytes, mime_type)`` or ``None``."""
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return None
+    request = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "sqwakvox-acp/1.0 (ACP image support)",
+            "Accept": "image/*",
+        },
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=IMAGE_FETCH_TIMEOUT_SECS) as response:
+            content_type = response.headers.get_content_type()
+            data = response.read(MAX_IMAGE_BYTES + 1)
+    except (OSError, ValueError) as exc:
+        logger.debug("Could not fetch ACP image %s: %s", url, exc)
+        return None
+    if not data or len(data) > MAX_IMAGE_BYTES:
+        return None
+    # Prefer magic-byte sniffing: some chart hosts mislabel PNG payloads as JPEG.
+    mime_type = _sniff_image_mime(data)
+    if mime_type is None and content_type in _IMAGE_MIME_TYPES:
+        mime_type = content_type
+    if mime_type is None:
+        return None
+    return data, mime_type
+
+
+async def _fetch_image(url: str) -> tuple[bytes, str] | None:
+    """Fetch a remote image off the event loop."""
+    return await asyncio.to_thread(_fetch_image_sync, url)
 
 
 def _available_commands() -> list[AvailableCommand]:
@@ -593,7 +651,7 @@ class SqwakvoxACPAgent:
                         session_id, UserMessageChunk(content=TextContentBlock(text=text))
                     )
                 elif role == "agent":
-                    await self._send_agent_text(session_id, text)
+                    await self._send_agent_reply(session_id, text)
                 else:
                     await self._send_thought(session_id, text)
 
@@ -1421,7 +1479,7 @@ class SqwakvoxACPAgent:
                     if not body:
                         continue
                     if role == "agent":
-                        await self._send_agent_text(session_id, body)
+                        await self._send_agent_reply(session_id, body)
                     elif role == "system":
                         level = entry.get("level")
                         if level == "error":
@@ -1513,6 +1571,32 @@ class SqwakvoxACPAgent:
             session_id,
             AgentMessageChunk(content=TextContentBlock(text=text)),
         )
+
+    async def _send_agent_reply(self, session_id: str, text: str) -> None:
+        """Send agent prose, converting Markdown image links into ACP image blocks."""
+        pos = 0
+        for match in _MARKDOWN_IMAGE_RE.finditer(text):
+            if match.start() > pos:
+                await self._send_agent_text(session_id, text[pos : match.start()])
+            url = match.group(2)
+            fetched = await _fetch_image(url)
+            if fetched is None:
+                await self._send_agent_text(session_id, match.group(0))
+            else:
+                data, mime_type = fetched
+                await self._send_update(
+                    session_id,
+                    AgentMessageChunk(
+                        content=ImageContentBlock(
+                            data=base64.b64encode(data).decode("ascii"),
+                            mime_type=mime_type,
+                            uri=url,
+                        )
+                    ),
+                )
+            pos = match.end()
+        if pos < len(text):
+            await self._send_agent_text(session_id, text[pos:])
 
     async def _send_long_agent_text(self, session_id: str, text: str) -> None:
         """Stream *text* across newline-aligned chunks for smooth ACP rendering."""

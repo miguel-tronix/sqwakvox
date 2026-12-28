@@ -4,6 +4,11 @@ from __future__ import annotations
 
 from jinja2 import Template
 
+_IMAGE_NOTE = (
+    "When a tool returns an image URL (for example a generated chart), "
+    "include it in your answer as a Markdown image: ![description](url).\n"
+)
+
 _RETRIEVAL_NOTE = (
     "For large documents, the context below contains only the table of "
     "contents and the first sections — use the `search_document` MCP tool "
@@ -18,6 +23,7 @@ SWE_SYSTEM_INSTRUCTIONS_TEMPLATE = Template(
     "Always ground your answers in the document context provided below; cite "
     "section headings when you can.\n"
     "When the user asks for code, prefer snippets from the loaded document.\n"
+    + _IMAGE_NOTE
     + _RETRIEVAL_NOTE
     + "\n"
     "You may create or update reusable skill files with the skills tool — one "
@@ -35,6 +41,7 @@ SWE_USER_PROMPT_TEMPLATE = Template(
     "Always ground your answers in the document context provided below; cite "
     "section headings when you can.\n"
     "When the user asks for code, prefer snippets from the loaded document.\n"
+    + _IMAGE_NOTE
     + _RETRIEVAL_NOTE
     + "\n"
     "You may create or update reusable skill files with the skills tool — one "

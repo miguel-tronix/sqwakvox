@@ -9,6 +9,7 @@ _INLINE_RE = re.compile(
     r"(`[^`]+`"
     r"|\*\*[^*\n]+?\*\*"
     r"|\*[^*\n]+?\*"
+    r"|!\[[^\]\n]*\]\(https?://[^)\s]+\)"
     r"|\[[^\]\n]+\]\(https?://[^)\s]+\))"
 )
 
@@ -27,6 +28,14 @@ def _format_inline(text: str) -> str:
             parts.append(f"<strong>{html.escape(token[2:-2])}</strong>")
         elif token.startswith("*") and token.endswith("*"):
             parts.append(f"<em>{html.escape(token[1:-1])}</em>")
+        elif token.startswith("!["):
+            split = token.find("](")
+            alt = token[2:split]
+            src = token[split + 2 : -1]
+            parts.append(
+                f'<img src="{html.escape(src, quote=True)}" '
+                f'alt="{html.escape(alt, quote=True)}" loading="lazy" />'
+            )
         elif token.startswith("["):
             split = token.find("](")
             label = token[1:split]
@@ -63,7 +72,9 @@ def render_markdown_html(markdown_text: str) -> str:
             if i < len(lines) and lines[i].strip().startswith("```"):
                 i += 1
             lang_attr = f' class="language-{html.escape(lang, quote=True)}"' if lang else ""
-            out.append(f"<pre><code{lang_attr}>{html.escape(chr(10).join(code_lines))}</code></pre>")
+            out.append(
+                f"<pre><code{lang_attr}>{html.escape(chr(10).join(code_lines))}</code></pre>"
+            )
             continue
 
         heading = re.match(r"^(#{1,6})\s+(.+)$", trimmed)

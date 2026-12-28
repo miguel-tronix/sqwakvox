@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +16,7 @@ from acp.schema import (
     ConfigOptionUpdate,
     CurrentModeUpdate,
     EnvVariable,
+    ImageContentBlock,
     Implementation,
     McpServerStdio,
     ResourceContentBlock,
@@ -47,6 +49,15 @@ class _RecordingClient:
                 continue
             if isinstance(upd, AgentMessageChunk) and isinstance(upd.content, TextContentBlock):
                 out.append(upd.content.text)
+        return out
+
+    def agent_images(self, session_id: str | None = None) -> list[ImageContentBlock]:
+        out: list[ImageContentBlock] = []
+        for sid, upd in self.updates:
+            if session_id is not None and sid != session_id:
+                continue
+            if isinstance(upd, AgentMessageChunk) and isinstance(upd.content, ImageContentBlock):
+                out.append(upd.content)
         return out
 
     def thoughts(self, session_id: str | None = None) -> list[str]:
@@ -417,6 +428,109 @@ async def test_slash_commands_and_chat_flow(acp_harness: Any, tmp_path: Path) ->
 
     await agent.prompt(sid, [TextContentBlock(text="/close")])
     assert session.active_source() is None
+
+
+@pytest.mark.asyncio
+async def test_agent_markdown_image_is_sent_as_acp_image_block(
+    acp_harness: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agent, client, _session = acp_harness()
+    created = await agent.new_session(cwd=str(tmp_path))
+    sid = created.session_id
+    payload = b"\xff\xd8\xff\xe0fake-jpeg"
+
+    async def fake_fetch(url: str) -> tuple[bytes, str] | None:
+        assert url == "https://example.com/chart.jpg"
+        return payload, "image/jpeg"
+
+    monkeypatch.setattr("sqwakvox.acp_presenter._fetch_image", fake_fetch)
+
+    await agent._send_agent_reply(
+        sid,
+        "Here is the chart:\n\n![Quarterly revenue](https://example.com/chart.jpg)\n\nDone.",
+    )
+
+    texts = client.agent_texts(sid)
+    assert any("Here is the chart:" in t for t in texts)
+    assert any("Done." in t for t in texts)
+    assert all("![Quarterly revenue]" not in t for t in texts)
+    images = client.agent_images(sid)
+    assert len(images) == 1
+    assert images[0].mime_type == "image/jpeg"
+    assert images[0].uri == "https://example.com/chart.jpg"
+    assert base64.b64decode(images[0].data) == payload
+
+
+@pytest.mark.asyncio
+async def test_prompt_streams_chart_markdown_as_acp_image_block(
+    acp_harness: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agent, client, session = acp_harness()
+    doc_path = tmp_path / "report.md"
+    doc_path.write_text("# Report\nRevenue: $10", encoding="utf-8")
+    created = await agent.new_session(cwd=str(tmp_path))
+    sid = created.session_id
+    await agent.prompt(sid, [TextContentBlock(text="/open report.md")])
+    client.updates.clear()
+
+    async def fake_execute_agent(
+        *, user_query: str, on_progress: Any = None, on_complete: Any = None, **_kwargs: Any
+    ) -> Any:
+        result = AgentResult(
+            response="Revenue chart:\n\n![Revenue](https://example.com/revenue.jpg)",
+            success=True,
+        )
+        if on_progress is not None:
+            on_progress(TaskStatus.STARTED, None)
+        if on_complete is not None:
+            on_complete(TaskStatus.SUCCESS, result)
+        return _DoneHandle(result)
+
+    session.presenter.execute_agent = fake_execute_agent  # type: ignore[method-assign]
+
+    async def fake_fetch(url: str) -> tuple[bytes, str] | None:
+        assert url == "https://example.com/revenue.jpg"
+        return b"\xff\xd8\xff\xe0chart", "image/jpeg"
+
+    monkeypatch.setattr("sqwakvox.acp_presenter._fetch_image", fake_fetch)
+
+    response = await agent.prompt(sid, [TextContentBlock(text="Make a revenue chart")])
+    assert response.stop_reason == "end_turn"
+    assert any("Revenue chart:" in t for t in client.agent_texts(sid))
+    images = client.agent_images(sid)
+    assert len(images) == 1
+    assert images[0].uri == "https://example.com/revenue.jpg"
+    assert base64.b64decode(images[0].data) == b"\xff\xd8\xff\xe0chart"
+
+
+@pytest.mark.asyncio
+async def test_agent_markdown_image_falls_back_to_text_when_fetch_fails(
+    acp_harness: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    agent, client, _session = acp_harness()
+    created = await agent.new_session(cwd=str(tmp_path))
+    sid = created.session_id
+
+    async def fake_fetch(_url: str) -> tuple[bytes, str] | None:
+        return None
+
+    monkeypatch.setattr("sqwakvox.acp_presenter._fetch_image", fake_fetch)
+
+    token = "![Chart](https://example.com/missing.png)"
+    await agent._send_agent_reply(sid, f"Result: {token}")
+
+    assert client.agent_images(sid) == []
+    assert any(token in t for t in client.agent_texts(sid))
+
+
+def test_sniff_image_mime_detects_common_formats() -> None:
+    from sqwakvox.acp_presenter import _sniff_image_mime
+
+    assert _sniff_image_mime(b"\x89PNG\r\n\x1a\nrest") == "image/png"
+    assert _sniff_image_mime(b"\xff\xd8\xff\xe0rest") == "image/jpeg"
+    assert _sniff_image_mime(b"GIF89arest") == "image/gif"
+    assert _sniff_image_mime(b"RIFF1234WEBPrest") == "image/webp"
+    assert _sniff_image_mime(b"not an image") is None
 
 
 @pytest.mark.asyncio

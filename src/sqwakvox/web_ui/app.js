@@ -641,7 +641,7 @@ function renderChat(source = state.activeSource) {
 }
 
 function appendInlineMarkdown(parent, text) {
-  const tokenRe = /(`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*|\[[^\]]+\]\(https?:\/\/[^)\s]+\))/g;
+  const tokenRe = /(`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*|!\[[^\]]*\]\(https?:\/\/[^)\s]+\)|\[[^\]]+\]\(https?:\/\/[^)\s]+\))/g;
   let last = 0;
   for (const match of text.matchAll(tokenRe)) {
     if (match.index > last) parent.append(document.createTextNode(text.slice(last, match.index)));
@@ -652,6 +652,13 @@ function appendInlineMarkdown(parent, text) {
       parent.append(el("strong", { textContent: tok.slice(2, -2) }));
     } else if (tok.startsWith("*")) {
       parent.append(el("em", { textContent: tok.slice(1, -1) }));
+    } else if (tok.startsWith("![")) {
+      const m = tok.match(/^!\[([^\]]*)\]\(([^)]+)\)$/);
+      if (m) {
+        parent.append(el("img", { src: m[2], alt: m[1], loading: "lazy" }));
+      } else {
+        parent.append(document.createTextNode(tok));
+      }
     } else {
       const m = tok.match(/^\[([^\]]+)\]\(([^)]+)\)$/);
       if (m) {
