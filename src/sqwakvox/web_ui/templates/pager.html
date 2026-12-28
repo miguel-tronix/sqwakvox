@@ -1,0 +1,21 @@
+{% if page_range %}
+<span class="pager-label">pages {{ page_range.start_page }}–{{ page_range.end_page }} of {{ page_range.total_pages }}</span>
+<form class="pager-jump" hx-post="/partials/pager" hx-target="#pager" hx-swap="innerHTML">
+  <input type="hidden" name="source" value="{{ source }}" />
+  <input type="hidden" name="action" value="seek" />
+  <input type="number" name="page" min="1" max="{{ page_range.total_pages }}" value="{{ page_range.start_page }}" aria-label="Page number" />
+  <button type="submit">Go</button>
+</form>
+<button type="button"
+  hx-post="/partials/pager"
+  hx-vals='{"source": {{ source|tojson }}, "action": "up"}'
+  hx-target="#pager"
+  hx-swap="innerHTML"
+  {% if not page_range.has_previous %}disabled{% endif %}>Load more ↑</button>
+<button type="button"
+  hx-post="/partials/pager"
+  hx-vals='{"source": {{ source|tojson }}, "action": "down"}'
+  hx-target="#pager"
+  hx-swap="innerHTML"
+  {% if not page_range.has_next %}disabled{% endif %}>Load more ↓</button>
+{% endif %}

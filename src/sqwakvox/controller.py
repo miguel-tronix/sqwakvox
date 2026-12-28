@@ -496,6 +496,27 @@ class AppController:
         return f"## Page {page_num}\n\n{body}"
 
     @staticmethod
+    def _is_heading_line(stripped: str) -> tuple[str, str] | None:
+        if len(stripped) <= 120 and re.match(
+            r"^(Chapter|Part|Section|Appendix)\s+[A-Z0-9ivxIVX]+(?:[:.\s]|$)",
+            stripped,
+        ):
+            return ("h3", stripped)
+        if re.match(r"^\d+(?:\.\d+)+\s+\S.{1,80}$", stripped):
+            return ("h4", stripped)
+        return None
+
+    @staticmethod
+    def _is_list_line(stripped: str) -> tuple[str, str] | None:
+        bullet = re.match(r"^[•◦▪▫\-*]\s+(.+)$", stripped)
+        if bullet:
+            return ("ul", bullet.group(1).strip())
+        numbered = re.match(r"^\d+[.)]\s+(.+)$", stripped)
+        if numbered:
+            return ("ol", numbered.group(1).strip())
+        return None
+
+    @staticmethod
     def _is_code_line(line: str) -> bool:
         stripped = line.strip()
         if not stripped:
@@ -505,13 +526,31 @@ class AppController:
         if stripped.startswith(
             (
                 ">>> ", "$ ", "fn ", "def ", "class ", "import ",
-                "from ", "use ", "let ", "pub ", "async ",
+                "from ", "use ", "let ", "pub ", "async ", "return ",
             )
         ):
             return True
         return stripped.endswith(("{", "}", ");", "]:")) or bool(
             re.match(r"^[a-zA-Z_][\w.]*\([^)]*\)\s*;?$", stripped)
         )
+
+    @staticmethod
+    def _join_prose_lines(lines: list[str]) -> str:
+        """Reflow wrapped PDF prose lines into a single paragraph."""
+        if not lines:
+            return ""
+        out = lines[0]
+        for nxt in lines[1:]:
+            if (
+                len(out) >= 2
+                and out.endswith("-")
+                and out[-2].islower()
+                and nxt[:1].islower()
+            ):
+                out = out[:-1] + nxt
+            else:
+                out = f"{out} {nxt}"
+        return out
 
     @staticmethod
     def _format_fast_pdf_page_html(page_num: int, raw_text: str) -> str:
@@ -523,29 +562,72 @@ class AppController:
         body = md[len(prefix) :] if md.startswith(prefix) else md
 
         html_blocks: list[str] = []
-        for block in body.split("\n\n"):
-            lines = [ln for ln in block.splitlines() if ln.strip()]
-            if not lines:
-                continue
-            first = lines[0].strip()
-            if len(lines) == 1 and re.match(
-                r"^(Chapter|Part|Section|Appendix)\s+[A-Z0-9ivxIVX]+[:.\s]", first
-            ):
-                html_blocks.append(f"<h3>{html.escape(first)}</h3>")
-                continue
-            if len(lines) == 1 and re.match(r"^\d+(?:\.\d+)+\s+\S.{2,80}$", first):
-                html_blocks.append(f"<h4>{html.escape(first)}</h4>")
+        para_buf: list[str] = []
+        code_buf: list[str] = []
+        list_kind: str | None = None
+        list_items: list[str] = []
+
+        def flush_para() -> None:
+            if para_buf:
+                html_blocks.append(f"<p>{html.escape(AppController._join_prose_lines(para_buf))}</p>")
+                para_buf.clear()
+
+        def flush_code() -> None:
+            if code_buf:
+                html_blocks.append(f"<pre><code>{html.escape(chr(10).join(code_buf))}</code></pre>")
+                code_buf.clear()
+
+        def flush_list() -> None:
+            nonlocal list_kind
+            if list_items and list_kind:
+                items_html = "".join(f"<li>{html.escape(it)}</li>" for it in list_items)
+                html_blocks.append(f"<{list_kind}>{items_html}</{list_kind}>")
+                list_items.clear()
+                list_kind = None
+
+        for raw_line in body.splitlines():
+            stripped = raw_line.strip()
+            if not stripped:
+                flush_para()
+                flush_code()
+                flush_list()
                 continue
 
-            code_count = sum(1 for ln in lines if AppController._is_code_line(ln))
-            if code_count >= max(1, (len(lines) + 1) // 2) and (
-                len(lines) > 1 or AppController._is_code_line(lines[0])
-            ):
-                code_text = html.escape("\n".join(lines))
-                html_blocks.append(f"<pre><code>{code_text}</code></pre>")
-            else:
-                joined = "<br />\n".join(html.escape(ln) for ln in lines)
-                html_blocks.append(f"<p>{joined}</p>")
+            heading = AppController._is_heading_line(stripped)
+            if heading is not None:
+                flush_para()
+                flush_code()
+                flush_list()
+                tag, text = heading
+                html_blocks.append(f"<{tag}>{html.escape(text)}</{tag}>")
+                continue
+
+            list_entry = AppController._is_list_line(stripped)
+            if list_entry is not None:
+                flush_para()
+                flush_code()
+                kind, item_text = list_entry
+                if list_kind is not None and list_kind != kind:
+                    flush_list()
+                list_kind = kind
+                list_items.append(item_text)
+                continue
+
+            if AppController._is_code_line(raw_line):
+                flush_para()
+                flush_list()
+                code_buf.append(raw_line)
+                continue
+
+            flush_code()
+            flush_list()
+            para_buf.append(stripped)
+            if len(stripped) < 68 and stripped.endswith((".", "!", "?", ":")):
+                flush_para()
+
+        flush_para()
+        flush_code()
+        flush_list()
 
         body_html = "\n".join(html_blocks)
         return (

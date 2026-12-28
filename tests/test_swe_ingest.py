@@ -400,3 +400,31 @@ def test_epub_convert_inlines_relative_images(tmp_path) -> None:
     assert doc is not None
     expected_b64 = base64.b64encode(png_bytes).decode("ascii")
     assert f"data:image/png;base64,{expected_b64}" in doc.raw_html
+
+
+def test_fast_pdf_html_reflows_single_newline_headings_code_and_prose() -> None:
+    from sqwakvox.controller import AppController
+
+    sample = "\n".join(
+        [
+            "print(content)",
+            "Summary: In this chapter, we explored functional programming in Python,",
+            "while leveraging the power of functional programming.",
+            "Chapter 4: Concurrency and Parallelism",
+            "Welcome to Chapter 4 of the guide on writing fast",
+            "and reliable Python services.",
+            "4.1 Understanding Concurrency and Parallelism",
+            "- Threading for I/O-bound tasks",
+            "- Multiprocessing for CPU-bound tasks",
+        ]
+    )
+    out = AppController._format_fast_pdf_page_html(26, sample)
+    assert '<header class="page-label">Page 26</header>' in out
+    assert "<pre><code>print(content)</code></pre>" in out
+    assert "<h3>Chapter 4: Concurrency and Parallelism</h3>" in out
+    assert "<h4>4.1 Understanding Concurrency and Parallelism</h4>" in out
+    assert "<li>Threading for I/O-bound tasks</li>" in out
+    assert (
+        "<p>Summary: In this chapter, we explored functional programming in Python, "
+        "while leveraging the power of functional programming.</p>"
+    ) in out

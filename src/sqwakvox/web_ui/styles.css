@@ -279,6 +279,10 @@ button.primary:hover:not(:disabled) {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+.agent-view {
+  font: 13px/1.55 var(--sans);
+  white-space: normal;
+}
 .document-html-view {
   flex: 1 1 0;
   min-height: 0;

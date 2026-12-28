@@ -5,6 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Sqwakvox — Web Presenter</title>
     <link rel="stylesheet" href="/static/styles.css?v=sqwakoxui" />
+    <script src="/static/htmx.min.js" defer></script>
   </head>
   <body>
     <div id="gate" class="gate hidden">
@@ -94,7 +95,7 @@
         </div>
         <pre id="document-view" class="document-view"></pre>
         <iframe id="document-html-view" class="document-html-view hidden" sandbox="" title="Document HTML view"></iframe>
-        <pre id="agent-view" class="agent-view hidden"></pre>
+        <div id="agent-view" class="agent-view hidden"></div>
       </main>
 
       <section class="chat">

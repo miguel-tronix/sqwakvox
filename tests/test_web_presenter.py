@@ -283,3 +283,49 @@ def test_document_detail_exposes_raw_html_and_joins_slices(session: DocSession) 
     assert "<p>Page 1</p>" in joined
     assert "<p>Page 2</p>" in joined
     assert "<hr />" in joined
+
+
+def test_htmx_asset_and_jinja_partials(client: Any, session: DocSession) -> None:
+    from sqwakvox.models import StructuredDocument
+
+    assert client.get("/static/htmx.min.js").status_code == 200
+
+    doc = StructuredDocument(
+        file_name="guide.pdf",
+        raw_markdown="# Guide",
+        raw_html="<article class='pdf-page'><p>Page 1</p></article>",
+        metadata={
+            "page_range": (1, 5),
+            "total_pages": 20,
+            "pages_in_batch": 5,
+        },
+    )
+    session._register_document("guide.pdf", doc, "swe")
+    session.activate("guide.pdf")
+
+    docs_resp = client.get("/partials/documents")
+    assert docs_resp.status_code == 200
+    assert "guide.pdf" in docs_resp.text
+
+    tabs_resp = client.get("/partials/tabs")
+    assert tabs_resp.status_code == 200
+    assert "tab active" in tabs_resp.text
+
+    pager_resp = client.get("/partials/pager")
+    assert pager_resp.status_code == 200
+    assert "pages 1\u20135 of 20" in pager_resp.text
+    assert 'hx-post="/partials/pager"' in pager_resp.text
+
+    theme_resp = client.post("/partials/theme", data={"theme": "sqwakoxui-light"})
+    assert theme_resp.status_code == 204
+    assert "sqwakvox_theme=sqwakoxui-light" in theme_resp.headers.get("set-cookie", "")
+
+    md_resp = client.post(
+        "/partials/render-markdown",
+        data={"text": "## Summary\n\nUse **bold** and `code` and <script>alert(1)</script>."},
+    )
+    assert md_resp.status_code == 200
+    assert "<h2>Summary</h2>" in md_resp.text
+    assert "<strong>bold</strong>" in md_resp.text
+    assert "<code>code</code>" in md_resp.text
+    assert "<script>" not in md_resp.text
