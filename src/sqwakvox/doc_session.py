@@ -142,6 +142,21 @@ class Job:
 # --------------------------------------------------------------------------- #
 
 
+def _extract_html_body(html: str) -> str:
+    """Return the inner ``<body>`` content of *html*, or *html* as-is."""
+    match = re.search(r"<body[^>]*>(.*)</body>", html, flags=re.IGNORECASE | re.DOTALL)
+    return match.group(1).strip() if match else html
+
+
+def _join_html_slices(first: str, second: str) -> str:
+    """Concatenate two HTML document slices into a single body-wrapped string."""
+    if not first:
+        return second
+    if not second:
+        return first
+    return f"{_extract_html_body(first)}\n<hr />\n{_extract_html_body(second)}"
+
+
 def _strip_markup(markup: str) -> str:
     """Best-effort Rich-markup -> plain-text conversion."""
     try:
@@ -640,6 +655,7 @@ class DocSession:
             if include_rendered:
                 detail["rendered"] = render_document_text(doc, loaded.domain_id)
             detail["markdown"] = doc.raw_markdown
+            detail["html"] = doc.raw_html
         return detail
 
     def data_store(self, source: str | None = None) -> dict[str, str]:
@@ -1219,6 +1235,10 @@ class DocSession:
 
         pages_in_batch = int(batch.metadata.get("pages_in_batch") or loaded.batch_size)
         loaded.structured.raw_markdown += "\n\n" + batch.raw_markdown
+        if batch.raw_html:
+            loaded.structured.raw_html = _join_html_slices(
+                loaded.structured.raw_html, batch.raw_html
+            )
         loaded.structured.tables.extend(batch.tables)
         loaded.rendered_pages = start_page + pages_in_batch - 1
         loaded.next_batch = loaded.rendered_pages // max(1, loaded.batch_size)
@@ -1283,6 +1303,10 @@ class DocSession:
         loaded.structured.raw_markdown = (
             batch.raw_markdown + "\n\n" + loaded.structured.raw_markdown
         )
+        if batch.raw_html:
+            loaded.structured.raw_html = _join_html_slices(
+                batch.raw_html, loaded.structured.raw_html
+            )
         loaded.structured.tables = [*batch.tables, *loaded.structured.tables]
         loaded.window_start = start_page
         self._postprocessed_sources.discard(source)
@@ -1347,6 +1371,7 @@ class DocSession:
         loaded.rendered_pages = page + pages_in_batch - 1
         loaded.next_batch = loaded.rendered_pages // max(1, loaded.batch_size)
         loaded.structured.raw_markdown = batch.raw_markdown
+        loaded.structured.raw_html = batch.raw_html
         loaded.structured.tables = list(batch.tables)
         self._postprocessed_sources.discard(source)
 

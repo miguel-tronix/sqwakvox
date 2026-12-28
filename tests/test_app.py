@@ -722,3 +722,31 @@ async def test_render_pane_virtualized_render_resize_and_clear() -> None:
         pane.clear_document()
         await pilot.pause()
         assert pane.virtual_size.height == 0
+
+
+@pytest.mark.asyncio
+async def test_sqwakoxui_theme_registered_and_active() -> None:
+    """SqwakvoxApp registers and activates the sqwakoxui theme on mount,
+    and lets users switch themes via #theme-selector."""
+    app = SqwakvoxApp()
+    async with app.run_test() as pilot:
+        assert "sqwakoxui" in app.available_themes
+        assert app.theme == "sqwakoxui"
+        theme = app.get_theme("sqwakoxui")
+        assert theme is not None
+        assert theme.dark is True
+        assert theme.primary == "#f26d21"
+        assert theme.background == "#131519"
+        assert theme.surface == "#1b1e24"
+        assert theme.panel == "#232730"
+        assert theme.success == "#3ec6e0"
+
+        selector = app.query_one("#theme-selector", Select)
+        assert selector.value == "sqwakoxui"
+        selector.value = "textual-dark"
+        await pilot.pause()
+        assert app.theme == "textual-dark"
+
+        selector.value = "sqwakoxui"
+        await pilot.pause()
+        assert app.theme == "sqwakoxui"

@@ -4,7 +4,8 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Sqwakvox — Web Presenter</title>
-    <link rel="stylesheet" href="/static/styles.css" />
+    <link rel="stylesheet" href="/static/styles.css?v=sqwakoxui" />
+    <script src="/static/htmx.min.js" defer></script>
   </head>
   <body>
     <div id="gate" class="gate hidden">
@@ -53,6 +54,15 @@
           <input id="api-key" type="password" placeholder="resolved on the worker if empty" />
         </label>
 
+        <label class="field">
+          <span>Theme</span>
+          <select id="theme-select" aria-label="Theme">
+            <option value="sqwakoxui">Sqwakox UI (Dark)</option>
+            <option value="sqwakoxui-light">Sqwakox UI (Light)</option>
+            <option value="default">Default</option>
+          </select>
+        </label>
+
         <div class="actions">
           <button id="btn-open" class="primary">Load &amp; Parse</button>
           <button id="btn-cancel" disabled>Cancel</button>
@@ -84,7 +94,8 @@
           <div class="pager" id="pager"></div>
         </div>
         <pre id="document-view" class="document-view"></pre>
-        <pre id="agent-view" class="agent-view hidden"></pre>
+        <iframe id="document-html-view" class="document-html-view hidden" sandbox="" title="Document HTML view"></iframe>
+        <div id="agent-view" class="agent-view hidden"></div>
       </main>
 
       <section class="chat">
@@ -128,6 +139,6 @@
       </form>
     </dialog>
 
-    <script src="/static/app.js" type="module"></script>
+    <script src="/static/app.js?v=sqwakoxui" type="module"></script>
   </body>
 </html>

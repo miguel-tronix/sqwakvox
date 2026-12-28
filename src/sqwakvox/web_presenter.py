@@ -48,11 +48,19 @@ from starlette.datastructures import UploadFile
 from starlette.middleware import Middleware
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
-from starlette.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from starlette.responses import (
+    FileResponse,
+    HTMLResponse,
+    JSONResponse,
+    Response,
+    StreamingResponse,
+)
 from starlette.routing import BaseRoute, Mount, Route
 from starlette.staticfiles import StaticFiles
+from starlette.templating import Jinja2Templates
 
 from sqwakvox.doc_session import DocSession, SessionEvent, get_session
+from sqwakvox.web_markdown import render_markdown_html
 
 logger = logging.getLogger(__name__)
 
@@ -242,6 +250,103 @@ class WebPresenter:
                 },
             )
 
+        templates_dir = self.static_dir / "templates"
+        templates = (
+            Jinja2Templates(directory=str(templates_dir)) if templates_dir.is_dir() else None
+        )
+
+        async def partial_documents(request: Request) -> Response:
+            if not self.authorized(request):
+                return self._forbidden()
+            if templates is None:
+                return Response(status_code=404)
+            snap = self.session.snapshot()
+            return templates.TemplateResponse(
+                request,
+                "documents.html",
+                {
+                    "documents": snap["documents"],
+                    "active": self.session.active_document_name(),
+                },
+            )
+
+        async def partial_tabs(request: Request) -> Response:
+            if not self.authorized(request):
+                return self._forbidden()
+            if templates is None:
+                return Response(status_code=404)
+            snap = self.session.snapshot()
+            return templates.TemplateResponse(
+                request,
+                "tabs.html",
+                {
+                    "documents": snap["documents"],
+                    "active": self.session.active_document_name(),
+                },
+            )
+
+        async def partial_pager(request: Request) -> Response:
+            if not self.authorized(request):
+                return self._forbidden()
+            if templates is None:
+                return Response(status_code=404)
+            headers: dict[str, str] = {}
+            if request.method == "POST":
+                form = await request.form()
+                source = str(form.get("source") or "")
+                action = str(form.get("action") or "")
+                if source and action == "seek":
+                    page = _as_int(str(form.get("page") or "1"), 1)
+                    await _offload(
+                        self.call_tool(
+                            "sqwakvox_presenter_seek_page",
+                            {"source": source, "page": page},
+                        )
+                    )
+                    headers["HX-Trigger"] = "sqwakvox:doc-updated"
+                elif source and action in ("up", "down"):
+                    await _offload(
+                        self.call_tool(
+                            "sqwakvox_presenter_load_more",
+                            {"source": source, "direction": action},
+                        )
+                    )
+                    headers["HX-Trigger"] = "sqwakvox:doc-updated"
+            page_range = None
+            doc_source = ""
+            if self.session.active_source():
+                detail = self.session.document_detail(include_text=False)
+                doc_source = str(detail.get("source") or "")
+                page_range = detail.get("page_range") or (
+                    detail.get("metadata", {}).get("page_range")
+                    if isinstance(detail.get("metadata"), dict)
+                    else None
+                )
+            return templates.TemplateResponse(
+                request,
+                "pager.html",
+                {"page_range": page_range, "source": doc_source},
+                headers=headers,
+            )
+
+        async def partial_theme(request: Request) -> Response:
+            if not self.authorized(request):
+                return self._forbidden()
+            form = await request.form()
+            theme = str(form.get("theme") or "sqwakoxui")
+            if theme not in {"sqwakoxui", "sqwakoxui-light", "default"}:
+                theme = "sqwakoxui"
+            resp = Response(status_code=204, headers={"HX-Trigger": "sqwakvox:theme-updated"})
+            resp.set_cookie("sqwakvox_theme", theme, max_age=60 * 60 * 24 * 365, samesite="lax")
+            return resp
+
+        async def partial_render_markdown(request: Request) -> Response:
+            if not self.authorized(request):
+                return self._forbidden()
+            form = await request.form()
+            text = str(form.get("text") or "")
+            return HTMLResponse(render_markdown_html(text))
+
         routes: list[BaseRoute] = [
             Route("/", home),
             Route("/healthz", healthz),
@@ -250,6 +355,11 @@ class WebPresenter:
             Route("/api/call", api_call, methods=["POST"]),
             Route("/api/upload", api_upload, methods=["POST"]),
             Route("/api/events", api_events),
+            Route("/partials/documents", partial_documents, methods=["GET"]),
+            Route("/partials/tabs", partial_tabs, methods=["GET"]),
+            Route("/partials/pager", partial_pager, methods=["GET", "POST"]),
+            Route("/partials/theme", partial_theme, methods=["POST"]),
+            Route("/partials/render-markdown", partial_render_markdown, methods=["POST"]),
         ]
         if self.static_dir.is_dir():
             routes.append(

@@ -73,6 +73,7 @@ class TableData(BaseModel):
 class StructuredDocument(BaseModel):
     file_name: str
     raw_markdown: str
+    raw_html: str = ""
     tables: list[TableData] = Field(default_factory=list)
     metadata: dict[str, Any] = Field(default_factory=dict)
 

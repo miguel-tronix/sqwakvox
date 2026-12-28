@@ -1,0 +1,6 @@
+{% for doc in documents %}
+<div class="tab{% if doc.file_name == active %} active{% endif %}" data-doc="{{ doc.file_name }}">
+  <span class="tab-label">{{ doc.file_name }}</span>
+  <button class="tab-close" type="button" title="Close {{ doc.file_name }}" aria-label="Close {{ doc.file_name }}">×</button>
+</div>
+{% endfor %}

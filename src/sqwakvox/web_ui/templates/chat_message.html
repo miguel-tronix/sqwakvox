@@ -1,0 +1,8 @@
+<article class="msg {{ role }}">
+  <header>{{ role }}</header>
+  {% if role == "agent" %}
+  <div class="body">{{ body_html|safe }}</div>
+  {% else %}
+  <div class="body">{{ text }}</div>
+  {% endif %}
+</article>
