@@ -15,8 +15,12 @@ worker and reassembles multi-part sources itself.
 
 from __future__ import annotations
 
+import base64
+import html
 import logging
+import mimetypes
 import os
+import posixpath
 import re
 import time
 import urllib.parse
@@ -103,12 +107,11 @@ def convert(
         return _convert_epub(controller, source, is_cancelled)
     if plan.kind == "site":
         return _convert_site(controller, source, plan, is_cancelled)
-    fast_pdf_enabled = os.environ.get("SQWAKVOX_SWE_FAST_PDF", "1").strip().lower() not in (
-        "0",
-        "false",
-        "no",
-        "off",
-        "none",
+    fast_pdf_enabled = os.environ.get("SQWAKVOX_SWE_FAST_PDF", "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
     )
     fast_pdf_fn = getattr(controller, "convert_pdf_text_fast", None)
     if plan.metadata.get("source_type") == "pdf" and fast_pdf_enabled and callable(fast_pdf_fn):
@@ -124,6 +127,87 @@ def convert(
     return doc
 
 
+def _extract_clean_body(raw_html: str) -> str:
+    """Extract ``<body>`` contents and strip embedded scripts/styles."""
+    match = re.search(r"<body[^>]*>(.*)</body>", raw_html, flags=re.IGNORECASE | re.DOTALL)
+    body = match.group(1) if match else raw_html
+    body = re.sub(
+        r"<(script|style)\b[^>]*>.*?</\1>",
+        "",
+        body,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    return body.strip()
+
+
+_MAX_INLINE_IMAGE_BYTES = 2 * 1024 * 1024  # 2 MB cap per embedded EPUB image
+
+
+def _build_epub_image_map(book: Any, ebooklib_mod: Any) -> dict[str, str]:
+    """Build ``{zip_path_or_basename: data_uri}`` for images inside an EPUB."""
+    image_map: dict[str, str] = {}
+    item_image = getattr(ebooklib_mod, "ITEM_IMAGE", None)
+    if item_image is not None:
+        items = book.get_items_of_type(item_image)
+    elif hasattr(book, "get_items"):
+        items = book.get_items()
+    else:
+        items = []
+    for item in items:
+        media_type = getattr(item, "media_type", "") or ""
+        name = (item.get_name() or "").lstrip("/")
+        if not name:
+            continue
+        if not media_type.startswith("image/"):
+            guessed, _ = mimetypes.guess_type(name)
+            if not guessed or not guessed.startswith("image/"):
+                continue
+            media_type = guessed
+        raw_bytes = item.get_content()
+        if not isinstance(raw_bytes, bytes) or len(raw_bytes) > _MAX_INLINE_IMAGE_BYTES:
+            continue
+        encoded = base64.b64encode(raw_bytes).decode("ascii")
+        uri = f"data:{media_type};base64,{encoded}"
+        norm = posixpath.normpath(name)
+        image_map[norm] = uri
+        image_map.setdefault(posixpath.basename(norm), uri)
+    return image_map
+
+
+def _inline_epub_images(body: str, chapter_name: str, image_map: dict[str, str]) -> str:
+    """Rewrite relative ``src`` / ``xlink:href`` image refs in *body* to data URIs."""
+    if not image_map:
+        return body
+    chapter_dir = posixpath.dirname(chapter_name.lstrip("/"))
+
+    def _replace_attr(match: re.Match[str]) -> str:
+        prefix, quote, raw_ref = match.group(1), match.group(2), match.group(3)
+        ref = raw_ref.strip()
+        if ref.startswith(("data:", "http://", "https://", "#")):
+            return match.group(0)
+        clean_ref = ref.split("#", 1)[0].split("?", 1)[0]
+        resolved = posixpath.normpath(
+            posixpath.join(chapter_dir, clean_ref) if chapter_dir else clean_ref
+        ).lstrip("/")
+        data_uri = image_map.get(resolved) or image_map.get(posixpath.basename(resolved))
+        if not data_uri:
+            return match.group(0)
+        return f"{prefix}{quote}{data_uri}{quote}"
+
+    body = re.sub(
+        r"""(<img\b[^>]*?\bsrc\s*=\s*)(["'])([^"']+)\2""",
+        _replace_attr,
+        body,
+        flags=re.IGNORECASE,
+    )
+    return re.sub(
+        r"""(<image\b[^>]*?\b(?:xlink:)?href\s*=\s*)(["'])([^"']+)\2""",
+        _replace_attr,
+        body,
+        flags=re.IGNORECASE,
+    )
+
+
 def _convert_site(
     controller: Any,
     root_url: str,
@@ -133,6 +217,7 @@ def _convert_site(
     """Convert every crawled page (single-URL Docling fetch) and concatenate."""
     pages = plan.inputs
     parts: list[str] = []
+    html_parts: list[str] = []
     toc: list[str] = []
     converted = 0
     for url in pages:
@@ -145,6 +230,15 @@ def _convert_site(
         title = _page_title(page_doc)
         toc.append(title)
         parts.append(f"## {title}\n\nURL: {url}\n\n{page_doc.raw_markdown}")
+        if page_doc.raw_html:
+            body = _extract_clean_body(page_doc.raw_html)
+            if body:
+                safe_title = html.escape(title)
+                safe_url = html.escape(url, quote=True)
+                html_parts.append(
+                    f'<section class="site-page"><h2>{safe_title}</h2>'
+                    f'<p><a href="{safe_url}">{safe_url}</a></p>\n{body}</section>'
+                )
         converted += 1
         if converted < len(pages) and converted % 5 == 0:
             time.sleep(SITE_PAGE_DELAY)
@@ -154,6 +248,7 @@ def _convert_site(
     return StructuredDocument(
         file_name=f"{host} (docs)",
         raw_markdown="\n\n".join(parts),
+        raw_html="\n<hr />\n".join(html_parts),
         tables=[],
         metadata={
             "source_type": "site",
@@ -180,34 +275,46 @@ def _convert_epub(controller: Any, source: str, is_cancelled: Any) -> Structured
     worker's Docling models do the heavy lifting; the resulting markdown is
     concatenated under ``## <chapter title>`` headings.
     """
-    from ebooklib import ITEM_DOCUMENT, epub  # type: ignore[import-untyped]
+    import ebooklib  # type: ignore[import-untyped]
+    from ebooklib import ITEM_DOCUMENT, epub
 
     book = epub.read_epub(source)
-    chapters: list[tuple[str, str]] = []
+    image_map = _build_epub_image_map(book, ebooklib)
+    chapters: list[tuple[str, str, str]] = []
     seen: set[str] = set()
     for item in book.get_items_of_type(ITEM_DOCUMENT):
         if is_cancelled():
             return None
         content = item.get_content().decode("utf-8", errors="replace")
-        title = _chapter_title(content, item.get_name() or "")
+        item_name = item.get_name() or ""
+        title = _chapter_title(content, item_name)
         if title in seen:
             title = f"{title} ({len(chapters) + 1})"
         seen.add(title)
         md = controller.convert_html_string(
-            content, name=item.get_name() or "", is_cancelled=is_cancelled
+            content, name=item_name, is_cancelled=is_cancelled
         )
         if not md.strip():
             continue
-        chapters.append((title, md))
+        chapter_body = _inline_epub_images(
+            _extract_clean_body(content), item_name, image_map
+        )
+        chapters.append((title, md, chapter_body))
 
     if not chapters:
         raise ValueError(f"No readable chapters found in EPUB: {source}")
 
-    toc = [title for title, _md in chapters]
-    parts = [f"## {title}\n\n{md}" for title, md in chapters]
+    toc = [title for title, _md, _html in chapters]
+    parts = [f"## {title}\n\n{md}" for title, md, _html in chapters]
+    html_parts = [
+        f'<section class="epub-chapter"><h2>{html.escape(title)}</h2>\n{body}</section>'
+        for title, _md, body in chapters
+        if body
+    ]
     return StructuredDocument(
         file_name=Path(source).name,
         raw_markdown="\n\n".join(parts),
+        raw_html="\n<hr />\n".join(html_parts),
         tables=[],
         metadata={
             "source_type": "epub",

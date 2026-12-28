@@ -27,6 +27,8 @@ const state = {
   lastUploadedPath: "",
   pageInfo: null,
   chatCollapsed: localStorage.getItem("sqwakvox_chat_collapsed") === "1",
+  theme: localStorage.getItem("sqwakvox_theme") || "sqwakoxui",
+  renderedHtml: "",
 };
 
 /* ------------------------------------------------------------------ api --- */
@@ -90,9 +92,25 @@ function setChatCollapsed(collapsed) {
   localStorage.setItem("sqwakvox_chat_collapsed", state.chatCollapsed ? "1" : "0");
 }
 
+function setTheme(theme) {
+  const valid = ["sqwakoxui", "sqwakoxui-light", "default"];
+  const value = valid.includes(theme) ? theme : "sqwakoxui";
+  state.theme = value;
+  if (value === "default") {
+    document.documentElement.removeAttribute("data-theme");
+  } else {
+    document.documentElement.dataset.theme = value;
+  }
+  localStorage.setItem("sqwakvox_theme", value);
+  const select = $("theme-select");
+  if (select && select.value !== value) select.value = value;
+  if (state.renderedHtml) applyHtmlDocument(state.renderedHtml);
+}
+
 /* ---------------------------------------------------------------- boot --- */
 
 async function boot() {
+  setTheme(state.theme);
   try {
     const health = await (await fetch("/api/health", { headers: headers() })).json();
     if (!health.auth_required && state.token) {
@@ -499,10 +517,83 @@ async function openDocument() {
   }
 }
 
+function buildHtmlSrcdoc(rawHtml) {
+  const isDefault = state.theme === "default";
+  const isLight = state.theme === "sqwakoxui-light";
+  const scheme = isLight ? "light" : "dark";
+  const bg = isLight ? "#fafbfd" : isDefault ? "#0e1116" : "#1e222a";
+  const surface = isLight ? "#eceef2" : isDefault ? "#151a21" : "#232730";
+  const border = isLight ? "rgba(0, 0, 0, 0.10)" : isDefault ? "#2a323d" : "rgba(255, 255, 255, 0.10)";
+  const text = isLight ? "#1e222a" : isDefault ? "#d7dee8" : "#e8eaed";
+  const muted = isLight ? "#5a6270" : isDefault ? "#8b98a8" : "#9aa1ae";
+  const accent = isLight ? "#d95a12" : isDefault ? "#4aa8ff" : "#f26d21";
+  const style = `<style>
+    :root { color-scheme: ${scheme}; }
+    body {
+      margin: 0;
+      padding: 18px 22px;
+      background: ${bg};
+      color: ${text};
+      font: 14px/1.6 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      overflow-wrap: anywhere;
+    }
+    h1, h2, h3, h4 { color: ${text}; margin-top: 1.2em; margin-bottom: 0.45em; }
+    a { color: ${accent}; }
+    img, svg { max-width: 100%; height: auto; border-radius: 4px; }
+    .pdf-page { margin-bottom: 18px; }
+    .page-label {
+      font: 600 11px/1 ui-monospace, monospace;
+      text-transform: uppercase;
+      letter-spacing: 1px;
+      color: ${muted};
+      margin-bottom: 10px;
+      padding-bottom: 4px;
+      border-bottom: 1px solid ${border};
+    }
+    table { border-collapse: collapse; width: 100%; margin: 14px 0; font-size: 13px; }
+    th, td { border: 1px solid ${border}; padding: 6px 10px; text-align: left; }
+    th { background: ${surface}; }
+    pre, code {
+      background: ${surface};
+      border: 1px solid ${border};
+      border-radius: 4px;
+      font-family: ui-monospace, "SFMono-Regular", "JetBrains Mono", Menlo, Consolas, monospace;
+    }
+    pre { padding: 10px 12px; overflow-x: auto; }
+    code { padding: 1px 4px; }
+    pre code { background: none; border: none; padding: 0; }
+    hr { border: none; border-top: 1px solid ${border}; margin: 20px 0; }
+    figcaption, .caption { color: ${muted}; font-size: 12px; }
+  </style>`;
+  if (/<\/head>/i.test(rawHtml)) {
+    return rawHtml.replace(/<\/head>/i, `${style}</head>`);
+  }
+  return `<!doctype html><html><head><meta charset="utf-8" />${style}</head><body>${rawHtml}</body></html>`;
+}
+
+function applyHtmlDocument(rawHtml) {
+  const textView = $("document-view");
+  const htmlView = $("document-html-view");
+  state.renderedHtml = rawHtml || "";
+  if (rawHtml && htmlView) {
+    htmlView.srcdoc = buildHtmlSrcdoc(rawHtml);
+    const showingDoc = state.view === "document";
+    htmlView.classList.toggle("hidden", !showingDoc);
+    textView.classList.add("hidden");
+  } else {
+    if (htmlView) {
+      htmlView.classList.add("hidden");
+      htmlView.removeAttribute("srcdoc");
+    }
+    textView.classList.toggle("hidden", state.view !== "document");
+  }
+}
+
 async function renderDocument(source = state.activeSource) {
   const view = $("document-view");
   if (!source) {
     state.renderedSource = null;
+    applyHtmlDocument("");
     view.textContent = "Load a document to see it rendered here.";
     return;
   }
@@ -510,7 +601,13 @@ async function renderDocument(source = state.activeSource) {
     const data = await callTool("sqwakvox_presenter_document", { source });
     if (source === state.activeSource) {
       state.renderedSource = source;
-      view.textContent = data.document?.rendered || "(empty document)";
+      const html = data.document?.html || "";
+      if (html) {
+        applyHtmlDocument(html);
+      } else {
+        applyHtmlDocument("");
+        view.textContent = data.document?.rendered || "(empty document)";
+      }
       const info = data.document?.page_range;
       state.pageInfo = info ? { ...info, source } : null;
       renderPager();
@@ -518,6 +615,7 @@ async function renderDocument(source = state.activeSource) {
   } catch (error) {
     if (source === state.activeSource) {
       state.renderedSource = null;
+      applyHtmlDocument("");
       view.textContent = `Could not render document: ${error.message}`;
     }
   }
@@ -542,15 +640,108 @@ function renderChat(source = state.activeSource) {
     });
 }
 
+function appendInlineMarkdown(parent, text) {
+  const tokenRe = /(`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*|\[[^\]]+\]\(https?:\/\/[^)\s]+\))/g;
+  let last = 0;
+  for (const match of text.matchAll(tokenRe)) {
+    if (match.index > last) parent.append(document.createTextNode(text.slice(last, match.index)));
+    const tok = match[0];
+    if (tok.startsWith("`")) {
+      parent.append(el("code", { textContent: tok.slice(1, -1) }));
+    } else if (tok.startsWith("**")) {
+      parent.append(el("strong", { textContent: tok.slice(2, -2) }));
+    } else if (tok.startsWith("*")) {
+      parent.append(el("em", { textContent: tok.slice(1, -1) }));
+    } else {
+      const m = tok.match(/^\[([^\]]+)\]\(([^)]+)\)$/);
+      if (m) {
+        parent.append(
+          el("a", { href: m[2], textContent: m[1], target: "_blank", rel: "noopener noreferrer" }),
+        );
+      } else {
+        parent.append(document.createTextNode(tok));
+      }
+    }
+    last = match.index + tok.length;
+  }
+  if (last < text.length) parent.append(document.createTextNode(text.slice(last)));
+}
+
+function renderMarkdown(text) {
+  const root = el("div", { className: "md-body" });
+  const lines = String(text || "").replace(/\r\n/g, "\n").split("\n");
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    if (line.trim().startsWith("```")) {
+      const codeLines = [];
+      i += 1;
+      while (i < lines.length && !lines[i].trim().startsWith("```")) {
+        codeLines.push(lines[i]);
+        i += 1;
+      }
+      if (i < lines.length) i += 1;
+      root.append(el("pre", {}, el("code", { textContent: codeLines.join("\n") })));
+      continue;
+    }
+    const h = line.match(/^(#{1,4})\s+(.*)$/);
+    if (h) {
+      const tag = `h${h[1].length}`;
+      const node = el(tag);
+      appendInlineMarkdown(node, h[2]);
+      root.append(node);
+      i += 1;
+      continue;
+    }
+    if (/^\s*[-*]\s+/.test(line)) {
+      const ul = el("ul");
+      while (i < lines.length && /^\s*[-*]\s+/.test(lines[i])) {
+        const li = el("li");
+        appendInlineMarkdown(li, lines[i].replace(/^\s*[-*]\s+/, ""));
+        ul.append(li);
+        i += 1;
+      }
+      root.append(ul);
+      continue;
+    }
+    if (!line.trim()) {
+      i += 1;
+      continue;
+    }
+    const p = el("p");
+    const paraLines = [];
+    while (
+      i < lines.length &&
+      lines[i].trim() &&
+      !lines[i].trim().startsWith("```") &&
+      !/^#{1,4}\s+/.test(lines[i]) &&
+      !/^\s*[-*]\s+/.test(lines[i])
+    ) {
+      paraLines.push(lines[i]);
+      i += 1;
+    }
+    paraLines.forEach((pl, idx) => {
+      if (idx > 0) p.append(el("br"));
+      appendInlineMarkdown(p, pl);
+    });
+    root.append(p);
+  }
+  return root;
+}
+
 function appendMessage(message) {
   if (!message || !message.role) return;
   const bubble = el("div", { className: `msg ${message.role} level-${message.level || "info"}` });
   bubble.append(el("span", { className: "who", textContent: message.role }));
-  bubble.append(document.createTextNode(message.text || ""));
+  if (message.role === "agent") {
+    bubble.append(renderMarkdown(message.text || ""));
+  } else {
+    bubble.append(document.createTextNode(message.text || ""));
+  }
   $("chat-log").append(bubble);
   scrollChat();
   if (message.role === "agent") {
-    $("agent-view").append(document.createTextNode((message.text || "") + "\n\n"));
+    $("agent-view").append(renderMarkdown(message.text || ""));
   }
 }
 
@@ -953,6 +1144,10 @@ function wireEvents() {
   $("chat-form").onsubmit = sendChat;
 
   $("domain").onchange = refreshSkills;
+  const themeSelect = $("theme-select");
+  if (themeSelect) {
+    themeSelect.onchange = () => setTheme(themeSelect.value);
+  }
   $("api-key").oninput = () => {
     $("key-hint").textContent = $("api-key").value ? "in memory for this tab" : "";
   };
@@ -970,7 +1165,10 @@ function wireEvents() {
       for (const sibling of $("view-tabs").querySelectorAll("button")) {
         sibling.classList.toggle("active", sibling === button);
       }
-      $("document-view").classList.toggle("hidden", state.view !== "document");
+      const showDoc = state.view === "document";
+      $("document-view").classList.toggle("hidden", !showDoc || Boolean(state.renderedHtml));
+      const htmlView = $("document-html-view");
+      if (htmlView) htmlView.classList.toggle("hidden", !showDoc || !state.renderedHtml);
       $("agent-view").classList.toggle("hidden", state.view !== "agent");
     };
   }

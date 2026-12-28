@@ -276,6 +276,7 @@ def test_swe_pdf_convert_uses_fast_text_layer_without_docling(
     from sqwakvox.controller import AppController
 
     monkeypatch.setenv("SQWAKVOX_DOCLING_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setenv("SQWAKVOX_SWE_FAST_PDF", "1")
     pdf_path = tmp_path / "cookbook.pdf"
     _write_two_page_digital_pdf(pdf_path)
 
@@ -296,3 +297,135 @@ def test_swe_pdf_convert_uses_fast_text_layer_without_docling(
     assert "## Page 1" in doc.raw_markdown
     assert "Chapter 1: Fast SWE PDF" in doc.raw_markdown
     assert "Page two code example" not in doc.raw_markdown
+    assert '<header class="page-label">Page 1</header>' in doc.raw_html
+    assert "<h3>Chapter 1: Fast SWE PDF</h3>" in doc.raw_html
+
+
+def test_epub_convert_populates_clean_raw_html(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """EPUB conversion preserves chapter HTML (with scripts/styles stripped)."""
+    import sys
+    from types import SimpleNamespace
+
+    class _Item:
+        def __init__(self, name: str, body: str) -> None:
+            self._name = name
+            self._body = body
+
+        def get_name(self) -> str:
+            return self._name
+
+        def get_content(self) -> bytes:
+            return self._body.encode("utf-8")
+
+    class _Book:
+        def get_items_of_type(self, _kind: object) -> list[_Item]:
+            return [
+                _Item(
+                    "ch1.xhtml",
+                    "<html><head><title>Intro</title><style>body{color:red}</style></head>"
+                    "<body><script>alert(1)</script><p>Hello <b>EPUB</b></p></body></html>",
+                )
+            ]
+
+    fake_ebooklib = SimpleNamespace(
+        ITEM_DOCUMENT=1,
+        epub=SimpleNamespace(read_epub=lambda _src: _Book()),
+    )
+    monkeypatch.setitem(sys.modules, "ebooklib", fake_ebooklib)
+
+    class _StubCtrl:
+        def convert_html_string(self, _content: str, **_kwargs: object) -> str:
+            return "Hello **EPUB**"
+
+    epub_path = tmp_path / "book.epub"
+    epub_path.write_bytes(b"zip")
+    plan = build_ingest_plan(str(epub_path))
+    doc = convert(_StubCtrl(), str(epub_path), plan, lambda: False)
+
+    assert doc is not None
+    assert "<h2>Intro</h2>" in doc.raw_html
+    assert "<p>Hello <b>EPUB</b></p>" in doc.raw_html
+    assert "<script>" not in doc.raw_html
+    assert "<style>" not in doc.raw_html
+
+
+def test_epub_convert_inlines_relative_images(tmp_path) -> None:
+    import base64
+    import zipfile
+
+    class _StubCtrl:
+        def convert_html_string(self, _content: str, **_kwargs: object) -> str:
+            return "Chapter 1"
+
+    png_bytes = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    )
+    epub_path = tmp_path / "img_book.epub"
+    container_xml = (
+        '<?xml version="1.0"?>'
+        '<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+        "<rootfiles>"
+        '<rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>'
+        "</rootfiles>"
+        "</container>"
+    )
+    opf_xml = (
+        '<?xml version="1.0" encoding="utf-8"?>'
+        '<package xmlns="http://www.idpf.org/2007/opf" version="2.0">'
+        '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">'
+        "<dc:title>Img Book</dc:title>"
+        "</metadata>"
+        "<manifest>"
+        '<item id="ch1" href="text/ch1.xhtml" media-type="application/xhtml+xml"/>'
+        '<item id="fig1" href="images/fig1.png" media-type="image/png"/>'
+        "</manifest>"
+        '<spine><itemref idref="ch1"/></spine>'
+        "</package>"
+    )
+    ch1_xhtml = (
+        '<?xml version="1.0" encoding="utf-8"?>'
+        '<html xmlns="http://www.w3.org/1999/xhtml">'
+        '<body><h1>Chapter 1</h1><p><img src="../images/fig1.png" alt="Fig 1"/></p></body>'
+        "</html>"
+    )
+    with zipfile.ZipFile(epub_path, "w") as zf:
+        zf.writestr("META-INF/container.xml", container_xml)
+        zf.writestr("OEBPS/content.opf", opf_xml)
+        zf.writestr("OEBPS/text/ch1.xhtml", ch1_xhtml)
+        zf.writestr("OEBPS/images/fig1.png", png_bytes)
+
+    plan = build_ingest_plan(str(epub_path))
+    doc = convert(_StubCtrl(), str(epub_path), plan, lambda: False)
+    assert doc is not None
+    expected_b64 = base64.b64encode(png_bytes).decode("ascii")
+    assert f"data:image/png;base64,{expected_b64}" in doc.raw_html
+
+
+def test_fast_pdf_html_reflows_single_newline_headings_code_and_prose() -> None:
+    from sqwakvox.controller import AppController
+
+    sample = "\n".join(
+        [
+            "print(content)",
+            "Summary: In this chapter, we explored functional programming in Python,",
+            "while leveraging the power of functional programming.",
+            "Chapter 4: Concurrency and Parallelism",
+            "Welcome to Chapter 4 of the guide on writing fast",
+            "and reliable Python services.",
+            "4.1 Understanding Concurrency and Parallelism",
+            "- Threading for I/O-bound tasks",
+            "- Multiprocessing for CPU-bound tasks",
+        ]
+    )
+    out = AppController._format_fast_pdf_page_html(26, sample)
+    assert '<header class="page-label">Page 26</header>' in out
+    assert "<pre><code>print(content)</code></pre>" in out
+    assert "<h3>Chapter 4: Concurrency and Parallelism</h3>" in out
+    assert "<h4>4.1 Understanding Concurrency and Parallelism</h4>" in out
+    assert "<li>Threading for I/O-bound tasks</li>" in out
+    assert (
+        "<p>Summary: In this chapter, we explored functional programming in Python, "
+        "while leveraging the power of functional programming.</p>"
+    ) in out

@@ -1,0 +1,8 @@
+{% for doc in documents %}
+<li class="doc-item{% if doc.file_name == active %} active{% endif %}" data-doc="{{ doc.file_name }}">
+  <div class="doc-name">{{ doc.file_name }}</div>
+  <div class="doc-meta">{{ doc.domain_id }} · {{ doc.tables|length }} tables · {{ doc.char_count }} chars</div>
+</li>
+{% else %}
+<li class="muted">No documents open yet.</li>
+{% endfor %}

@@ -15,6 +15,7 @@ from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.reactive import reactive
 from textual.screen import ModalScreen
+from textual.theme import Theme
 from textual.widgets import (
     Button,
     Checkbox,
@@ -57,6 +58,40 @@ PDF_BATCH_SIZE = int(os.environ.get("SQWAKVOX_PDF_BATCH_SIZE", "10"))
 #: ~386 ms p95 scroll latency while parsing, versus ~116 ms with the animation
 #: stopped).  8 fps still reads as "busy" at one docked line of text.
 SPINNER_FPS = int(os.environ.get("SQWAKVOX_SPINNER_FPS", "8"))
+
+#: Dark charcoal + ember-orange theme ported from the Sqwakoxy Rust GUI
+#: (``/home2/app2/sqwakoxy/crates/gui/src/theme.rs`` ``ThemeMode::Dark``).
+SQWAKOXUI_THEME = Theme(
+    name="sqwakoxui",
+    primary="#f26d21",
+    secondary="#9aa1ae",
+    accent="#f26d21",
+    warning="#ffb400",
+    error="#ff7b72",
+    success="#3ec6e0",
+    foreground="#e8eaed",
+    background="#131519",
+    surface="#1b1e24",
+    panel="#232730",
+    boost="#2c313d",
+    dark=True,
+    variables={
+        "border": "#f26d21 55%",
+        "border-blurred": "#ffffff 14%",
+        "block-cursor-background": "#f26d21",
+        "block-cursor-foreground": "#131519",
+        "block-cursor-text-style": "none",
+        "footer-background": "#1b1e24",
+        "footer-key-foreground": "#f26d21",
+        "footer-description-foreground": "#c3c8d1",
+        "input-selection-background": "#f26d21 35%",
+        "input-cursor-background": "#f26d21",
+        "input-cursor-foreground": "#131519",
+        "button-color-foreground": "#e8eaed",
+        "text-muted": "#9aa1ae",
+        "text-secondary": "#c3c8d1",
+    },
+)
 
 CSS = """
 Screen {
@@ -240,8 +275,8 @@ Screen.chat-collapsed #btn-expand-chat {
 #status-bar {
     dock: bottom;
     height: 1;
-    background: $accent;
-    color: white;
+    background: $panel;
+    color: $foreground;
     padding: 0 1;
 }
 
@@ -472,6 +507,24 @@ class SqwakvoxApp(App[None]):
                 password=True,
                 id="api-key-input",
             )
+            yield Label("Theme:")
+            yield Select(
+                options=[
+                    ("Sqwakox UI", "sqwakoxui"),
+                    ("Textual Dark", "textual-dark"),
+                    ("Textual Light", "textual-light"),
+                    ("Nord", "nord"),
+                    ("Gruvbox", "gruvbox"),
+                    ("Dracula", "dracula"),
+                    ("Tokyo Night", "tokyo-night"),
+                    ("Monokai", "monokai"),
+                    ("Catppuccin Mocha", "catppuccin-mocha"),
+                    ("Solarized Light", "solarized-light"),
+                ],
+                value="sqwakoxui",
+                allow_blank=False,
+                id="theme-selector",
+            )
 
             yield Label("[bold]MCP Servers[/bold]", id="mcp-servers-label")
             yield ListView(id="mcp-servers-list")
@@ -537,6 +590,8 @@ class SqwakvoxApp(App[None]):
         yield Footer()
 
     def on_mount(self) -> None:
+        self.register_theme(SQWAKOXUI_THEME)
+        self.theme = SQWAKOXUI_THEME.name
         self._update_ui_state()
         self._load_mcp_servers()
         self._refresh_skills_list()
@@ -961,6 +1016,14 @@ class SqwakvoxApp(App[None]):
                 f"[bold red]Cross-validation error:[/bold red] {escape(extract_message(str(exc)))}",
                 persist=True,
             )
+
+    def on_select_changed(self, event: Select.Changed) -> None:
+        if (
+            event.select.id == "theme-selector"
+            and isinstance(event.value, str)
+            and event.value in self.available_themes
+        ):
+            self.theme = event.value
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         if event.button.id == "btn-browse":

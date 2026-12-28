@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import gc
+import html
 import logging
 import os
+import re
 import threading
 import time
 from collections.abc import Callable, Mapping
@@ -169,6 +171,16 @@ class AppController:
         pipeline_options = PdfPipelineOptions()
         pipeline_options.do_ocr = do_ocr
         pipeline_options.batch_polling_interval_seconds = 0.05
+        images_enabled = os.environ.get("SQWAKVOX_DOCLING_IMAGES", "1").strip().lower() not in (
+            "0",
+            "false",
+            "no",
+            "off",
+            "none",
+        )
+        pipeline_options.generate_picture_images = images_enabled
+        if images_enabled:
+            pipeline_options.images_scale = 1.0
 
         table_mode = os.environ.get("SQWAKVOX_DOCLING_TABLE_MODE", "fast").strip().lower()
         pipeline_options.table_structure_options = TableStructureOptions(
@@ -328,6 +340,16 @@ class AppController:
                 logger.info("Docling layout conversion complete. Processing tables...")
 
                 doc_md = result.document.export_to_markdown()
+                raw_html_fn = getattr(result.document, "export_to_html", None)
+                raw_html_val: Any = ""
+                if callable(raw_html_fn):
+                    try:
+                        from docling_core.types.doc.base import ImageRefMode
+
+                        raw_html_val = raw_html_fn(image_mode=ImageRefMode.EMBEDDED)
+                    except (ImportError, TypeError):
+                        raw_html_val = raw_html_fn()
+                doc_html = raw_html_val if isinstance(raw_html_val, str) else ""
                 doc_name = Path(source).name if "/" in source or "\\" in source else source
 
                 tables: list[TableData] = []
@@ -407,6 +429,7 @@ class AppController:
                 doc = StructuredDocument(
                     file_name=doc_name,
                     raw_markdown=doc_md,
+                    raw_html=doc_html,
                     tables=tables,
                     metadata={
                         "domain_id": domain_id,
@@ -488,6 +511,147 @@ class AppController:
             return ""
         body = "\n".join(cleaned)
         return f"## Page {page_num}\n\n{body}"
+
+    @staticmethod
+    def _is_heading_line(stripped: str) -> tuple[str, str] | None:
+        if len(stripped) <= 120 and re.match(
+            r"^(Chapter|Part|Section|Appendix)\s+[A-Z0-9ivxIVX]+(?:[:.\s]|$)",
+            stripped,
+        ):
+            return ("h3", stripped)
+        if re.match(r"^\d+(?:\.\d+)+\s+\S.{1,80}$", stripped):
+            return ("h4", stripped)
+        return None
+
+    @staticmethod
+    def _is_list_line(stripped: str) -> tuple[str, str] | None:
+        bullet = re.match(r"^[•◦▪▫\-*]\s+(.+)$", stripped)
+        if bullet:
+            return ("ul", bullet.group(1).strip())
+        numbered = re.match(r"^\d+[.)]\s+(.+)$", stripped)
+        if numbered:
+            return ("ol", numbered.group(1).strip())
+        return None
+
+    @staticmethod
+    def _is_code_line(line: str) -> bool:
+        stripped = line.strip()
+        if not stripped:
+            return False
+        if line.startswith(("    ", "\t")):
+            return True
+        if stripped.startswith(
+            (
+                ">>> ", "$ ", "fn ", "def ", "class ", "import ",
+                "from ", "use ", "let ", "pub ", "async ", "return ",
+            )
+        ):
+            return True
+        return stripped.endswith(("{", "}", ");", "]:")) or bool(
+            re.match(r"^[a-zA-Z_][\w.]*\([^)]*\)\s*;?$", stripped)
+        )
+
+    @staticmethod
+    def _join_prose_lines(lines: list[str]) -> str:
+        """Reflow wrapped PDF prose lines into a single paragraph."""
+        if not lines:
+            return ""
+        out = lines[0]
+        for nxt in lines[1:]:
+            if (
+                len(out) >= 2
+                and out.endswith("-")
+                and out[-2].islower()
+                and nxt[:1].islower()
+            ):
+                out = out[:-1] + nxt
+            else:
+                out = f"{out} {nxt}"
+        return out
+
+    @staticmethod
+    def _format_fast_pdf_page_html(page_num: int, raw_text: str) -> str:
+        """Format raw pypdfium2 page text into semantic HTML page cards."""
+        md = AppController._format_fast_pdf_page(page_num, raw_text)
+        if not md:
+            return ""
+        prefix = f"## Page {page_num}\n\n"
+        body = md[len(prefix) :] if md.startswith(prefix) else md
+
+        html_blocks: list[str] = []
+        para_buf: list[str] = []
+        code_buf: list[str] = []
+        list_kind: str | None = None
+        list_items: list[str] = []
+
+        def flush_para() -> None:
+            if para_buf:
+                html_blocks.append(f"<p>{html.escape(AppController._join_prose_lines(para_buf))}</p>")
+                para_buf.clear()
+
+        def flush_code() -> None:
+            if code_buf:
+                html_blocks.append(f"<pre><code>{html.escape(chr(10).join(code_buf))}</code></pre>")
+                code_buf.clear()
+
+        def flush_list() -> None:
+            nonlocal list_kind
+            if list_items and list_kind:
+                items_html = "".join(f"<li>{html.escape(it)}</li>" for it in list_items)
+                html_blocks.append(f"<{list_kind}>{items_html}</{list_kind}>")
+                list_items.clear()
+                list_kind = None
+
+        for raw_line in body.splitlines():
+            stripped = raw_line.strip()
+            if not stripped:
+                flush_para()
+                flush_code()
+                flush_list()
+                continue
+
+            heading = AppController._is_heading_line(stripped)
+            if heading is not None:
+                flush_para()
+                flush_code()
+                flush_list()
+                tag, text = heading
+                html_blocks.append(f"<{tag}>{html.escape(text)}</{tag}>")
+                continue
+
+            list_entry = AppController._is_list_line(stripped)
+            if list_entry is not None:
+                flush_para()
+                flush_code()
+                kind, item_text = list_entry
+                if list_kind is not None and list_kind != kind:
+                    flush_list()
+                list_kind = kind
+                list_items.append(item_text)
+                continue
+
+            if AppController._is_code_line(raw_line):
+                flush_para()
+                flush_list()
+                code_buf.append(raw_line)
+                continue
+
+            flush_code()
+            flush_list()
+            para_buf.append(stripped)
+            if len(stripped) < 68 and stripped.endswith((".", "!", "?", ":")):
+                flush_para()
+
+        flush_para()
+        flush_code()
+        flush_list()
+
+        body_html = "\n".join(html_blocks)
+        return (
+            f'<article class="pdf-page">'
+            f'<header class="page-label">Page {page_num}</header>\n'
+            f"{body_html}</article>"
+        )
 
     def convert_pdf_text_fast(
         self,
@@ -582,9 +746,11 @@ class AppController:
                     if start_p > total_pages or end_p < start_p:
                         pages_in_batch = 0
                         parts: list[str] = []
+                        html_parts: list[str] = []
                     else:
                         pages_in_batch = end_p - start_p + 1
                         parts = []
+                        html_parts = []
                         for page_num in range(start_p, end_p + 1):
                             if is_cancelled():
                                 span.set_attribute("cancelled", True)
@@ -601,6 +767,9 @@ class AppController:
                             formatted = self._format_fast_pdf_page(page_num, raw_text)
                             if formatted:
                                 parts.append(formatted)
+                                html_page = self._format_fast_pdf_page_html(page_num, raw_text)
+                                if html_page:
+                                    html_parts.append(html_page)
             except Exception as exc:
                 logger.warning(
                     "Fast PDF extraction failed for %s (%s); falling back to Docling",
@@ -619,10 +788,12 @@ class AppController:
                 )
 
             doc_md = "\n\n".join(parts)
+            doc_html = "\n<hr />\n".join(html_parts)
             doc_name = Path(source).name if "/" in source or "\\" in source else source
             doc = StructuredDocument(
                 file_name=doc_name,
                 raw_markdown=doc_md,
+                raw_html=doc_html,
                 tables=[],
                 metadata={
                     "domain_id": domain_id,
