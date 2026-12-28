@@ -241,6 +241,101 @@ class AppController:
                     self._no_ocr_converter = self._build_pdf_converter(do_ocr=False)
         return self._no_ocr_converter
 
+    def _try_load_cached_doc(
+        self,
+        source: str,
+        *,
+        domain_id: str,
+        page_range: tuple[int, int] | None,
+        skip_ocr: bool,
+        range_label: str,
+        span: Any,
+        tm: Any,
+        start_time: float,
+    ) -> tuple[StructuredDocument | None, Path | None, str | None]:
+        """Return a cached converted slice if present, plus cache coordinates for saving."""
+        from sqwakvox import storage
+
+        cache_dir = storage.docling_cache_dir()
+        cache_key: str | None = None
+        source_path = Path(source)
+        if cache_dir is not None and not self._converter_injected and source_path.is_file():
+            try:
+                cache_key = storage.docling_cache_key(
+                    source_path,
+                    domain_id=domain_id,
+                    page_range=page_range,
+                    skip_ocr=skip_ocr,
+                )
+            except OSError as exc:
+                logger.debug("Skipping Docling cache key for %s: %s", source, exc)
+
+        if cache_dir is not None and cache_key is not None:
+            cached_payload = storage.load_cached_document(cache_dir, cache_key)
+            if cached_payload is not None:
+                try:
+                    cached_doc = StructuredDocument.model_validate(cached_payload)
+                    duration = time.monotonic() - start_time
+                    span.set_attribute("cache_hit", True)
+                    span.set_attribute("file_name", cached_doc.file_name)
+                    span.set_attribute("tables_count", len(cached_doc.tables))
+                    span.set_attribute("markdown_length", len(cached_doc.raw_markdown or ""))
+                    span.set_attribute("duration_sec", duration)
+                    logger.info(
+                        "Docling cache hit for %s (pages=%s, %.3fs)",
+                        cached_doc.file_name,
+                        range_label,
+                        duration,
+                    )
+                    if tm.doc_ingest_counter:
+                        tm.doc_ingest_counter.add(1, {"status": "cache_hit", "domain": domain_id})
+                    if tm.doc_ingest_duration:
+                        tm.doc_ingest_duration.record(
+                            duration, {"status": "cache_hit", "domain": domain_id}
+                        )
+                    return cached_doc, cache_dir, cache_key
+                except Exception as exc:
+                    logger.debug("Invalid cached Docling entry %s: %s", cache_key, exc)
+
+        span.set_attribute("cache_hit", False)
+        return None, cache_dir, cache_key
+
+    def _save_and_record_ingest(
+        self,
+        doc: StructuredDocument,
+        *,
+        cache_dir: Path | None,
+        cache_key: str | None,
+        domain_id: str,
+        span: Any,
+        tm: Any,
+        start_time: float,
+    ) -> StructuredDocument:
+        """Persist converted slice to the Docling cache and record ingest telemetry."""
+        if cache_dir is not None and cache_key is not None:
+            from sqwakvox import storage
+
+            storage.save_cached_document(cache_dir, cache_key, doc.model_dump())
+
+        duration = time.monotonic() - start_time
+        md_len = len(doc.raw_markdown or "")
+        tables_count = len(doc.tables)
+        span.set_attribute("file_name", doc.file_name)
+        span.set_attribute("tables_count", tables_count)
+        span.set_attribute("markdown_length", md_len)
+        span.set_attribute("duration_sec", duration)
+        span.set_attribute("domain_id", domain_id)
+
+        if tm.doc_ingest_counter:
+            tm.doc_ingest_counter.add(1, {"status": "success", "domain": domain_id})
+        if tm.doc_ingest_duration:
+            tm.doc_ingest_duration.record(duration, {"status": "success", "domain": domain_id})
+        if tm.doc_markdown_length:
+            tm.doc_markdown_length.record(md_len)
+        if tm.doc_tables_count:
+            tm.doc_tables_count.record(tables_count)
+        return doc
+
     def convert_document(
         self,
         source: str,
@@ -278,54 +373,19 @@ class AppController:
                 # or SQWAKVOX_DOCLING_CACHE_DIR is configured) so repeat opens,
                 # page seeks, and retries return instantaneously instead of
                 # re-running Docling.
-                from sqwakvox import storage
+                cached_doc, cache_dir, cache_key = self._try_load_cached_doc(
+                    source,
+                    domain_id=domain_id,
+                    page_range=normalized_range,
+                    skip_ocr=skip_ocr,
+                    range_label=range_label,
+                    span=span,
+                    tm=tm,
+                    start_time=start_time,
+                )
+                if cached_doc is not None:
+                    return cached_doc
 
-                cache_dir = storage.docling_cache_dir()
-                cache_key: str | None = None
-                source_path = Path(source)
-                if cache_dir is not None and not self._converter_injected and source_path.is_file():
-                    try:
-                        cache_key = storage.docling_cache_key(
-                            source_path,
-                            domain_id=domain_id,
-                            page_range=normalized_range,
-                            skip_ocr=skip_ocr,
-                        )
-                    except OSError as exc:
-                        logger.debug("Skipping Docling cache key for %s: %s", source, exc)
-
-                if cache_dir is not None and cache_key is not None:
-                    cached_payload = storage.load_cached_document(cache_dir, cache_key)
-                    if cached_payload is not None:
-                        try:
-                            cached_doc = StructuredDocument.model_validate(cached_payload)
-                            duration = time.monotonic() - start_time
-                            span.set_attribute("cache_hit", True)
-                            span.set_attribute("file_name", cached_doc.file_name)
-                            span.set_attribute("tables_count", len(cached_doc.tables))
-                            span.set_attribute(
-                                "markdown_length", len(cached_doc.raw_markdown or "")
-                            )
-                            span.set_attribute("duration_sec", duration)
-                            logger.info(
-                                "Docling cache hit for %s (pages=%s, %.3fs)",
-                                cached_doc.file_name,
-                                range_label,
-                                duration,
-                            )
-                            if tm.doc_ingest_counter:
-                                tm.doc_ingest_counter.add(
-                                    1, {"status": "cache_hit", "domain": domain_id}
-                                )
-                            if tm.doc_ingest_duration:
-                                tm.doc_ingest_duration.record(
-                                    duration, {"status": "cache_hit", "domain": domain_id}
-                                )
-                            return cached_doc
-                        except Exception as exc:
-                            logger.debug("Invalid cached Docling entry %s: %s", cache_key, exc)
-
-                span.set_attribute("cache_hit", False)
                 converter = self.no_ocr_converter if skip_ocr else self.converter
                 if skip_ocr:
                     logger.info("PDF has a text layer; skipping OCR for %s", source)
@@ -441,28 +501,15 @@ class AppController:
                     },
                 )
 
-                if cache_dir is not None and cache_key is not None:
-                    storage.save_cached_document(cache_dir, cache_key, doc.model_dump())
-
-                duration = time.monotonic() - start_time
-                span.set_attribute("file_name", doc_name)
-                span.set_attribute("tables_count", len(tables))
-                span.set_attribute("markdown_length", len(doc_md))
-                span.set_attribute("duration_sec", duration)
-                span.set_attribute("domain_id", domain_id)
-
-                if tm.doc_ingest_counter:
-                    tm.doc_ingest_counter.add(1, {"status": "success", "domain": domain_id})
-                if tm.doc_ingest_duration:
-                    tm.doc_ingest_duration.record(
-                        duration, {"status": "success", "domain": domain_id}
-                    )
-                if tm.doc_markdown_length:
-                    tm.doc_markdown_length.record(len(doc_md))
-                if tm.doc_tables_count:
-                    tm.doc_tables_count.record(len(tables))
-
-                return doc
+                return self._save_and_record_ingest(
+                    doc,
+                    cache_dir=cache_dir,
+                    cache_key=cache_key,
+                    domain_id=domain_id,
+                    span=span,
+                    tm=tm,
+                    start_time=start_time,
+                )
             except Exception:
                 # Docling's base_pipeline catches SoftTimeLimitExceeded
                 # (raised by billiard when the Celery soft time limit fires
@@ -693,46 +740,19 @@ class AppController:
             },
         ) as span:
             span.set_attribute("ocr_skipped", True)
-            from sqwakvox import storage
+            cached_doc, cache_dir, cache_key = self._try_load_cached_doc(
+                source,
+                domain_id=domain_id,
+                page_range=normalized_range,
+                skip_ocr=True,
+                range_label=range_label,
+                span=span,
+                tm=tm,
+                start_time=start_time,
+            )
+            if cached_doc is not None:
+                return cached_doc
 
-            cache_dir = storage.docling_cache_dir()
-            cache_key: str | None = None
-            source_path = Path(source)
-            if cache_dir is not None and source_path.is_file():
-                try:
-                    cache_key = storage.docling_cache_key(
-                        source_path,
-                        domain_id=domain_id,
-                        page_range=normalized_range,
-                        skip_ocr=True,
-                    )
-                except OSError as exc:
-                    logger.debug("Skipping fast PDF cache key for %s: %s", source, exc)
-
-            if cache_dir is not None and cache_key is not None:
-                cached_payload = storage.load_cached_document(cache_dir, cache_key)
-                if cached_payload is not None:
-                    try:
-                        cached_doc = StructuredDocument.model_validate(cached_payload)
-                        duration = time.monotonic() - start_time
-                        span.set_attribute("cache_hit", True)
-                        span.set_attribute("file_name", cached_doc.file_name)
-                        span.set_attribute("tables_count", len(cached_doc.tables))
-                        span.set_attribute("markdown_length", len(cached_doc.raw_markdown or ""))
-                        span.set_attribute("duration_sec", duration)
-                        if tm.doc_ingest_counter:
-                            tm.doc_ingest_counter.add(
-                                1, {"status": "cache_hit", "domain": domain_id}
-                            )
-                        if tm.doc_ingest_duration:
-                            tm.doc_ingest_duration.record(
-                                duration, {"status": "cache_hit", "domain": domain_id}
-                            )
-                        return cached_doc
-                    except Exception as exc:
-                        logger.debug("Invalid cached fast-PDF entry %s: %s", cache_key, exc)
-
-            span.set_attribute("cache_hit", False)
             try:
                 with pdfium.PdfDocument(source) as pdf:
                     total_pages = len(pdf)
@@ -803,23 +823,15 @@ class AppController:
                     "fast_pdf": True,
                 },
             )
-            if cache_dir is not None and cache_key is not None:
-                storage.save_cached_document(cache_dir, cache_key, doc.model_dump())
-
-            duration = time.monotonic() - start_time
-            span.set_attribute("file_name", doc_name)
-            span.set_attribute("tables_count", 0)
-            span.set_attribute("markdown_length", len(doc_md))
-            span.set_attribute("duration_sec", duration)
-            if tm.doc_ingest_counter:
-                tm.doc_ingest_counter.add(1, {"status": "success", "domain": domain_id})
-            if tm.doc_ingest_duration:
-                tm.doc_ingest_duration.record(duration, {"status": "success", "domain": domain_id})
-            if tm.doc_markdown_length:
-                tm.doc_markdown_length.record(len(doc_md))
-            if tm.doc_tables_count:
-                tm.doc_tables_count.record(0)
-            return doc
+            return self._save_and_record_ingest(
+                doc,
+                cache_dir=cache_dir,
+                cache_key=cache_key,
+                domain_id=domain_id,
+                span=span,
+                tm=tm,
+                start_time=start_time,
+            )
 
     def convert_html_string(
         self,

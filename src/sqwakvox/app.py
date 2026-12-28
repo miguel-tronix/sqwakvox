@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import re
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -863,20 +864,26 @@ class SqwakvoxApp(App[None]):
             logger.warning("Could not read chat log from %s", path)
         return entries
 
+    def _run_on_ui_thread(self, fn: Callable[[], None]) -> None:
+        try:
+            self.call_from_thread(fn)
+        except RuntimeError:
+            fn()
+
+    def _append_chat_history(self, entry: str) -> None:
+        if self.active_document_name:
+            history = self.chat_histories.setdefault(self.active_document_name, [])
+            history.append(entry)
+            self._save_chat_log(self.active_document_name)
+
     def write_chat_message(self, markup: str, persist: bool = True) -> None:
         def _write() -> None:
             chat_log = self.query_one("#chat-log", RichLog)
             chat_log.write(markup)
-            if persist and self.active_document_name:
-                if self.active_document_name not in self.chat_histories:
-                    self.chat_histories[self.active_document_name] = []
-                self.chat_histories[self.active_document_name].append(markup)
-                self._save_chat_log(self.active_document_name)
+            if persist:
+                self._append_chat_history(markup)
 
-        try:
-            self.call_from_thread(_write)
-        except RuntimeError:
-            _write()
+        self._run_on_ui_thread(_write)
 
     def write_agent_response(self, markup: str) -> None:
         def _write() -> None:
@@ -886,10 +893,7 @@ class SqwakvoxApp(App[None]):
             except Exception:
                 pass
 
-        try:
-            self.call_from_thread(_write)
-        except RuntimeError:
-            _write()
+        self._run_on_ui_thread(_write)
 
     def write_agent_message(self, label_markup: str, body: str, persist: bool = True) -> None:
         """Write a labelled agent message with the body rendered verbatim.
@@ -921,16 +925,10 @@ class SqwakvoxApp(App[None]):
                 agent_pane.write(assembled)
             except Exception:
                 pass
-            if persist and self.active_document_name:
-                if self.active_document_name not in self.chat_histories:
-                    self.chat_histories[self.active_document_name] = []
-                self.chat_histories[self.active_document_name].append(label_markup + body)
-                self._save_chat_log(self.active_document_name)
+            if persist:
+                self._append_chat_history(label_markup + body)
 
-        try:
-            self.call_from_thread(_write)
-        except RuntimeError:
-            _write()
+        self._run_on_ui_thread(_write)
 
     def action_scroll_up(self) -> None:
         focused = self.focused

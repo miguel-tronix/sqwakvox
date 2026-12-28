@@ -16,12 +16,10 @@ from __future__ import annotations
 import json
 import logging
 import os
-import time
 
 from fastmcp import FastMCP
 
 from sqwakvox.domains.swe import skills as skills_store
-from sqwakvox.mcp_http import run_with_http_guard
 
 logger = logging.getLogger(__name__)
 
@@ -48,24 +46,16 @@ def _read_only_blocked(action: str) -> str | None:
 
 
 def _trace_tool(tool_name: str, fn: object) -> str:
-    """Record tool usage in telemetry, then run *fn* (mirrors calc server)."""
-    from sqwakvox.telemetry import get_telemetry, trace_span
+    """Record tool usage in telemetry, then run *fn*."""
+    from sqwakvox.mcp_http import trace_mcp_tool
 
-    tm = get_telemetry()
-    start = time.monotonic()
-    with trace_span("sqwakvox.mcp.skills", {"tool": tool_name}):
-        try:
-            result = fn()  # type: ignore[operator]
-        except Exception as exc:
-            logger.error("Skills tool %s failed: %s", tool_name, exc, exc_info=True)
-            if tm.mcp_tool_counter:
-                tm.mcp_tool_counter.add(1, {"tool": tool_name, "status": "failure"})
-            return f"Error: tool '{tool_name}' failed. Check server logs for details."
-    if tm.mcp_tool_counter:
-        tm.mcp_tool_counter.add(1, {"tool": tool_name, "status": "success"})
-    if tm.mcp_tool_duration:
-        tm.mcp_tool_duration.record(time.monotonic() - start, {"tool": tool_name})
-    return result  # type: ignore[no-any-return]
+    return trace_mcp_tool(
+        tool_name,
+        fn,  # type: ignore[arg-type]
+        span_name="sqwakvox.mcp.skills",
+        log_label="Skills",
+        tool_logger=logger,
+    )
 
 
 @mcp.tool(
@@ -190,20 +180,9 @@ def search_skills(query: str) -> str:
 
 def main() -> None:
     """Run the skills MCP server (default: stdio; HTTP needs opt-in)."""
-    import argparse
+    from sqwakvox.mcp_http import run_mcp_cli
 
-    parser = argparse.ArgumentParser(description="Sqwakvox skills MCP server")
-    parser.add_argument(
-        "--transport",
-        choices=["stdio", "sse", "http"],
-        default="stdio",
-        help="Transport to use (default: stdio)",
-    )
-    parser.add_argument("--host", default="127.0.0.1", help="Host for sse/http transport")
-    parser.add_argument("--port", type=int, default=8000, help="Port for sse/http transport")
-    args = parser.parse_args()
-
-    run_with_http_guard(mcp, args, server_name="skills")
+    run_mcp_cli(mcp, server_name="skills", description="Sqwakvox skills MCP server")
 
 
 if __name__ == "__main__":

@@ -40,6 +40,7 @@ import json
 import logging
 import os
 import secrets
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
@@ -180,17 +181,23 @@ class WebPresenter:
                 }
             )
 
-        async def api_tools(request: Request) -> Response:
-            if not self.authorized(request):
-                return self._forbidden()
+        def _protected(
+            handler: Callable[[Request], Awaitable[Response]],
+        ) -> Callable[[Request], Awaitable[Response]]:
+            async def _wrapped(request: Request) -> Response:
+                if not self.authorized(request):
+                    return self._forbidden()
+                return await handler(request)
+
+            return _wrapped
+
+        async def api_tools(_request: Request) -> Response:
             # Anyio threads for the MCP client and its polling, so a long
             # tool call never stalls the SSE stream on the same worker.
             tools = await _offload(self.list_tools())
             return JSONResponse({"ok": True, "tools": tools, "session": self.session.snapshot()})
 
         async def api_call(request: Request) -> Response:
-            if not self.authorized(request):
-                return self._forbidden()
             try:
                 body = await request.json()
             except Exception:
@@ -207,8 +214,6 @@ class WebPresenter:
             return JSONResponse(result)
 
         async def api_upload(request: Request) -> Response:
-            if not self.authorized(request):
-                return self._forbidden()
             try:
                 form = await request.form()
             except Exception as exc:
@@ -238,8 +243,6 @@ class WebPresenter:
             return JSONResponse({"ok": True, "path": str(target.resolve()), "file_name": filename})
 
         async def api_events(request: Request) -> Response:
-            if not self.authorized(request):
-                return self._forbidden()
             since_seq = _as_int(request.query_params.get("since_seq"), 0)
             return StreamingResponse(
                 self._event_stream(since_seq),
@@ -255,39 +258,26 @@ class WebPresenter:
             Jinja2Templates(directory=str(templates_dir)) if templates_dir.is_dir() else None
         )
 
-        async def partial_documents(request: Request) -> Response:
-            if not self.authorized(request):
-                return self._forbidden()
+        async def _render_doc_list_partial(request: Request, template_name: str) -> Response:
             if templates is None:
                 return Response(status_code=404)
             snap = self.session.snapshot()
             return templates.TemplateResponse(
                 request,
-                "documents.html",
+                template_name,
                 {
                     "documents": snap["documents"],
                     "active": self.session.active_document_name(),
                 },
             )
+
+        async def partial_documents(request: Request) -> Response:
+            return await _render_doc_list_partial(request, "documents.html")
 
         async def partial_tabs(request: Request) -> Response:
-            if not self.authorized(request):
-                return self._forbidden()
-            if templates is None:
-                return Response(status_code=404)
-            snap = self.session.snapshot()
-            return templates.TemplateResponse(
-                request,
-                "tabs.html",
-                {
-                    "documents": snap["documents"],
-                    "active": self.session.active_document_name(),
-                },
-            )
+            return await _render_doc_list_partial(request, "tabs.html")
 
         async def partial_pager(request: Request) -> Response:
-            if not self.authorized(request):
-                return self._forbidden()
             if templates is None:
                 return Response(status_code=404)
             headers: dict[str, str] = {}
@@ -330,8 +320,6 @@ class WebPresenter:
             )
 
         async def partial_theme(request: Request) -> Response:
-            if not self.authorized(request):
-                return self._forbidden()
             form = await request.form()
             theme = str(form.get("theme") or "sqwakoxui")
             if theme not in {"sqwakoxui", "sqwakoxui-light", "default"}:
@@ -341,8 +329,6 @@ class WebPresenter:
             return resp
 
         async def partial_render_markdown(request: Request) -> Response:
-            if not self.authorized(request):
-                return self._forbidden()
             form = await request.form()
             text = str(form.get("text") or "")
             return HTMLResponse(render_markdown_html(text))
@@ -351,15 +337,19 @@ class WebPresenter:
             Route("/", home),
             Route("/healthz", healthz),
             Route("/api/health", healthz),
-            Route("/api/tools", api_tools),
-            Route("/api/call", api_call, methods=["POST"]),
-            Route("/api/upload", api_upload, methods=["POST"]),
-            Route("/api/events", api_events),
-            Route("/partials/documents", partial_documents, methods=["GET"]),
-            Route("/partials/tabs", partial_tabs, methods=["GET"]),
-            Route("/partials/pager", partial_pager, methods=["GET", "POST"]),
-            Route("/partials/theme", partial_theme, methods=["POST"]),
-            Route("/partials/render-markdown", partial_render_markdown, methods=["POST"]),
+            Route("/api/tools", _protected(api_tools)),
+            Route("/api/call", _protected(api_call), methods=["POST"]),
+            Route("/api/upload", _protected(api_upload), methods=["POST"]),
+            Route("/api/events", _protected(api_events)),
+            Route("/partials/documents", _protected(partial_documents), methods=["GET"]),
+            Route("/partials/tabs", _protected(partial_tabs), methods=["GET"]),
+            Route("/partials/pager", _protected(partial_pager), methods=["GET", "POST"]),
+            Route("/partials/theme", _protected(partial_theme), methods=["POST"]),
+            Route(
+                "/partials/render-markdown",
+                _protected(partial_render_markdown),
+                methods=["POST"],
+            ),
         ]
         if self.static_dir.is_dir():
             routes.append(

@@ -68,28 +68,16 @@ def _rate_limit_allows(now: float | None = None) -> bool:
 
 
 def _trace_tool(tool_name: str, fn: object) -> str:
-    """Record tool usage in telemetry, then run *fn*.
+    """Record tool usage in telemetry, then run *fn*."""
+    from sqwakvox.mcp_http import trace_mcp_tool
 
-    Full traceback is logged server-side; the caller only receives a generic
-    error message so internals never leak over MCP.
-    """
-    from sqwakvox.telemetry import get_telemetry, trace_span
-
-    tm = get_telemetry()
-    start = time.monotonic()
-    with trace_span("sqwakvox.mcp.gateway", {"tool": tool_name}):
-        try:
-            result = fn()  # type: ignore[operator]
-        except Exception as exc:
-            logger.error("Gateway tool %s failed: %s", tool_name, exc, exc_info=True)
-            if tm.mcp_tool_counter:
-                tm.mcp_tool_counter.add(1, {"tool": tool_name, "status": "failure"})
-            return f"Error: tool '{tool_name}' failed. Check server logs for details."
-    if tm.mcp_tool_counter:
-        tm.mcp_tool_counter.add(1, {"tool": tool_name, "status": "success"})
-    if tm.mcp_tool_duration:
-        tm.mcp_tool_duration.record(time.monotonic() - start, {"tool": tool_name})
-    return result  # type: ignore[no-any-return]
+    return trace_mcp_tool(
+        tool_name,
+        fn,  # type: ignore[arg-type]
+        span_name="sqwakvox.mcp.gateway",
+        log_label="Gateway",
+        tool_logger=logger,
+    )
 
 
 @mcp.tool(

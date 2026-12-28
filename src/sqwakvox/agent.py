@@ -364,7 +364,7 @@ class AnyAgentOrchestrator:
         """Inject and render the domain's Jinja2 templates for the model.
 
         For models that do not support/accept a separate system role in agent
-        queries (e.g., gemini-3.6-flash), system instructions and context are
+        queries (when ``supports_system_role`` is ``False``), system instructions and context are
         injected directly into the user prompt template, and instructions is
         set to None.  For models supporting system roles, system instructions
         are rendered into instructions.

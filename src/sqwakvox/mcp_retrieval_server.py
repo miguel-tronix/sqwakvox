@@ -12,12 +12,11 @@ from __future__ import annotations
 
 import json
 import logging
-import time
 
 from fastmcp import FastMCP
 
 from sqwakvox.domains.swe import retrieval
-from sqwakvox.mcp_http import run_with_http_guard
+from sqwakvox.mcp_http import run_mcp_cli, trace_mcp_tool
 
 logger = logging.getLogger(__name__)
 
@@ -26,23 +25,13 @@ mcp = FastMCP("sqwakvox-retrieval")
 
 def _trace_tool(tool_name: str, fn: object) -> str:
     """Record tool usage in telemetry, then run *fn*."""
-    from sqwakvox.telemetry import get_telemetry, trace_span
-
-    tm = get_telemetry()
-    start = time.monotonic()
-    with trace_span("sqwakvox.mcp.retrieval", {"tool": tool_name}):
-        try:
-            result = fn()  # type: ignore[operator]
-        except Exception as exc:  # tools must not crash the server
-            logger.error("Retrieval tool %s failed: %s", tool_name, exc, exc_info=True)
-            if tm.mcp_tool_counter:
-                tm.mcp_tool_counter.add(1, {"tool": tool_name, "status": "failure"})
-            return f"Error: tool '{tool_name}' failed. Check server logs for details."
-    if tm.mcp_tool_counter:
-        tm.mcp_tool_counter.add(1, {"tool": tool_name, "status": "success"})
-    if tm.mcp_tool_duration:
-        tm.mcp_tool_duration.record(time.monotonic() - start, {"tool": tool_name})
-    return result  # type: ignore[no-any-return]
+    return trace_mcp_tool(
+        tool_name,
+        fn,  # type: ignore[arg-type]
+        span_name="sqwakvox.mcp.retrieval",
+        log_label="Retrieval",
+        tool_logger=logger,
+    )
 
 
 def _clamp_int(value: int, lo: int, hi: int) -> int:
@@ -118,20 +107,7 @@ def list_indexed_documents() -> str:
 
 def main() -> None:
     """Run the retrieval MCP server (default: stdio; HTTP needs opt-in)."""
-    import argparse
-
-    parser = argparse.ArgumentParser(description="Sqwakvox retrieval MCP server")
-    parser.add_argument(
-        "--transport",
-        choices=["stdio", "sse", "http"],
-        default="stdio",
-        help="Transport to use (default: stdio)",
-    )
-    parser.add_argument("--host", default="127.0.0.1", help="Host for sse/http transport")
-    parser.add_argument("--port", type=int, default=8000, help="Port for sse/http transport")
-    args = parser.parse_args()
-
-    run_with_http_guard(mcp, args, server_name="retrieval")
+    run_mcp_cli(mcp, server_name="retrieval", description="Sqwakvox retrieval MCP server")
 
 
 if __name__ == "__main__":

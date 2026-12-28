@@ -17,7 +17,7 @@ Feature: Multi-Provider LLM Agent Execution and Chat
 
   @happy-path @compatibility
   Scenario: System role fallback for models lacking system role support
-    Given a selected model provider "gemini:gemini-3.6-flash" that does not support system roles
+    Given a selected model provider whose "supports_system_role" is False
     And a valid API key for "GEMINI_API_KEY"
     When the user submits a query against the document context
     Then system instructions and document context should be merged into unified user prompt
@@ -48,7 +48,7 @@ Feature: Multi-Provider LLM Agent Execution and Chat
       | model_id                  | env_var           | supports_system_role |
       | openai:gpt-5.5-high       | OPENAI_API_KEY    | True                 |
       | anthropic:claude-4.6      | ANTHROPIC_API_KEY | True                 |
-      | gemini:gemini-3.8-flash   | GEMINI_API_KEY    | True                 |
-      | gemini:gemini-3.7-flash   | GEMINI_API_KEY    | True                 |
-      | gemini:gemini-3.6-flash   | GEMINI_API_KEY    | False                |
+      | gemini:gemini-helium      | GEMINI_API_KEY    | True                 |
+      | gemini:gemini-4-hydrogen  | GEMINI_API_KEY    | True                 |
+      | gemini:gemini-4-carbon    | GEMINI_API_KEY    | True                 |
       | deepseek:deepseek-v4-flash| DEEPSEEK_API_KEY  | True                 |

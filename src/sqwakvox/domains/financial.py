@@ -27,7 +27,7 @@ _IMAGE_NOTE = (
     "include it in your answer as a Markdown image: ![description](url).\n"
 )
 
-STANDARD_SYSTEM_INSTRUCTIONS_TEMPLATE = Template(
+_SYSTEM_PROMPT = (
     "You are a helpful Financial Document Assistant.\n"
     "Always ground your answers in the document context provided below.\n" + _IMAGE_NOTE + "\n"
     "--- DOCUMENT CONTEXT ---\n"
@@ -35,14 +35,9 @@ STANDARD_SYSTEM_INSTRUCTIONS_TEMPLATE = Template(
     "------------------------"
 )
 
-UNIFIED_USER_PROMPT_TEMPLATE = Template(
-    "You are a helpful Financial Document Assistant.\n"
-    "Always ground your answers in the document context provided below.\n" + _IMAGE_NOTE + "\n"
-    "--- DOCUMENT CONTEXT ---\n"
-    "{{ context }}\n"
-    "------------------------\n\n"
-    "{{ prompt }}"
-)
+STANDARD_SYSTEM_INSTRUCTIONS_TEMPLATE = Template(_SYSTEM_PROMPT)
+
+UNIFIED_USER_PROMPT_TEMPLATE = Template(_SYSTEM_PROMPT + "\n\n{{ prompt }}")
 
 
 def _validate_output(text: str, data_store: dict[str, object]) -> OutputGuardrailResult:
