@@ -22,9 +22,14 @@ from sqwakvox.domains.base import (
 from sqwakvox.guardrails import extract_data_store as extract_data_store
 from sqwakvox.models import StructuredDocument
 
+_IMAGE_NOTE = (
+    "When a tool returns an image URL (for example a generated chart), "
+    "include it in your answer as a Markdown image: ![description](url).\n"
+)
+
 STANDARD_SYSTEM_INSTRUCTIONS_TEMPLATE = Template(
     "You are a helpful Financial Document Assistant.\n"
-    "Always ground your answers in the document context provided below.\n\n"
+    "Always ground your answers in the document context provided below.\n" + _IMAGE_NOTE + "\n"
     "--- DOCUMENT CONTEXT ---\n"
     "{{ context }}\n"
     "------------------------"
@@ -32,7 +37,7 @@ STANDARD_SYSTEM_INSTRUCTIONS_TEMPLATE = Template(
 
 UNIFIED_USER_PROMPT_TEMPLATE = Template(
     "You are a helpful Financial Document Assistant.\n"
-    "Always ground your answers in the document context provided below.\n\n"
+    "Always ground your answers in the document context provided below.\n" + _IMAGE_NOTE + "\n"
     "--- DOCUMENT CONTEXT ---\n"
     "{{ context }}\n"
     "------------------------\n\n"

@@ -361,6 +361,7 @@ button.primary:hover:not(:disabled) {
 }
 .md-body pre code { background: none; border: none; padding: 0; }
 .md-body a { color: var(--accent); }
+.md-body img { display: block; max-width: 100%; height: auto; margin: 0.5em 0; border-radius: 4px; }
 
 .chat-form { display: flex; gap: 8px; align-items: flex-end; }
 .chat-form .primary { height: 38px; }
