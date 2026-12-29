@@ -731,3 +731,63 @@ async def test_sqwakoxy_presenter_context_and_resource_link_single_ingest_and_ta
     close_out = "".join(client.agent_texts(sid))
     assert "Closed" in close_out
     assert "### Open Documents" in close_out
+
+
+@pytest.mark.asyncio
+async def test_open_replays_saved_history_only_when_client_opts_in(
+    acp_harness: Any, tmp_path: Path
+) -> None:
+    from acp.schema import ClientCapabilities, Implementation
+
+    doc = tmp_path / "report.md"
+    doc.write_text("# Report\nRevenue up 12%.", encoding="utf-8")
+
+    # Without historyReplay capability, /open must not replay saved chat history.
+    agent_a, client_a, session_a = acp_harness()
+    await agent_a.initialize(
+        protocol_version=1,
+        client_capabilities=ClientCapabilities(_meta={"_document": {"version": 1}}),
+        client_info=Implementation(name="sqwakvox-gui", version="0.1.0"),
+    )
+    sid_a = (await agent_a.new_session(cwd=str(tmp_path))).session_id
+    await agent_a.prompt(sid_a, [TextContentBlock(text=f"/open {doc}")])
+    src_a = session_a.active_source()
+    assert src_a is not None
+    session_a.append_chat(src_a, "user", "Old question")
+    session_a.append_chat(src_a, "agent", "Old answer")
+    client_a.updates.clear()
+    await agent_a.prompt(sid_a, [TextContentBlock(text=f"/open {doc}")])
+    assert "Old answer" not in "".join(client_a.agent_texts(sid_a))
+
+    # With historyReplay=True, /open replays saved history once (not on second activate).
+    agent_b, client_b, session_b = acp_harness()
+    await agent_b.initialize(
+        protocol_version=1,
+        client_capabilities=ClientCapabilities(
+            _meta={"_document": {"version": 1, "historyReplay": True}}
+        ),
+        client_info=Implementation(name="sqwakvox-gui", version="0.1.0"),
+    )
+    sid_b = (await agent_b.new_session(cwd=str(tmp_path))).session_id
+    await agent_b.prompt(sid_b, [TextContentBlock(text=f"/open {doc}")])
+    src_b = session_b.active_source()
+    assert src_b is not None
+    # Simulate opening a document that already had saved chat history before /open.
+    session_b.append_chat(src_b, "user", "Old question")
+    session_b.append_chat(src_b, "agent", "Old answer")
+    agent_b._sessions[sid_b].replayed_sources.clear()
+    client_b.updates.clear()
+    await agent_b.prompt(sid_b, [TextContentBlock(text=f"/open {doc}")])
+    assert "Old answer" in "".join(client_b.agent_texts(sid_b))
+
+    # Re-activating the same doc in the same session does not duplicate history.
+    client_b.updates.clear()
+    await agent_b.prompt(sid_b, [TextContentBlock(text=f"/open {doc}")])
+    assert "Old answer" not in "".join(client_b.agent_texts(sid_b))
+
+    # /clear forgets the replayed marker so reopening can replay fresh history again.
+    await agent_b.prompt(sid_b, [TextContentBlock(text="/clear")])
+    session_b.append_chat(src_b, "agent", "Fresh answer")
+    client_b.updates.clear()
+    await agent_b.prompt(sid_b, [TextContentBlock(text=f"/open {doc}")])
+    assert "Fresh answer" in "".join(client_b.agent_texts(sid_b))
