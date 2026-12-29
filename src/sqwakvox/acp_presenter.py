@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import contextlib
 import importlib.metadata
 import logging
@@ -34,7 +35,9 @@ import os
 import re
 import shlex
 import sys
+import urllib.request
 import uuid
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -182,6 +185,62 @@ DEFAULT_SHOW_CHARS = 12_000
 OPEN_PREVIEW_CHARS = 4_000
 #: Maximum characters emitted per ``AgentMessageChunk`` notification.
 STREAM_CHUNK_CHARS = 8_000
+
+#: Markdown image syntax for remote images returned by tools (e.g. charts).
+_MARKDOWN_IMAGE_RE = re.compile(r"!\[([^\]\n]*)\]\((https?://[^)\s]+)\)")
+#: Refuse remote images larger than this many bytes.
+MAX_IMAGE_BYTES = 12 * 1024 * 1024
+#: Network timeout when fetching a remote image for ACP display.
+IMAGE_FETCH_TIMEOUT_SECS = 15.0
+_IMAGE_MIME_TYPES = {"image/png", "image/jpeg", "image/gif", "image/webp"}
+
+
+def _sniff_image_mime(data: bytes) -> str | None:
+    """Detect common raster image formats from magic bytes."""
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+def _fetch_image_sync(url: str) -> tuple[bytes, str] | None:
+    """Fetch a remote image and return ``(bytes, mime_type)`` or ``None``."""
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return None
+    request = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "sqwakvox-acp/1.0 (ACP image support)",
+            "Accept": "image/*",
+        },
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=IMAGE_FETCH_TIMEOUT_SECS) as response:
+            content_type = response.headers.get_content_type()
+            data = response.read(MAX_IMAGE_BYTES + 1)
+    except (OSError, ValueError) as exc:
+        logger.debug("Could not fetch ACP image %s: %s", url, exc)
+        return None
+    if not data or len(data) > MAX_IMAGE_BYTES:
+        return None
+    # Prefer magic-byte sniffing: some chart hosts mislabel PNG payloads as JPEG.
+    mime_type = _sniff_image_mime(data)
+    if mime_type is None and content_type in _IMAGE_MIME_TYPES:
+        mime_type = content_type
+    if mime_type is None:
+        return None
+    return data, mime_type
+
+
+async def _fetch_image(url: str) -> tuple[bytes, str] | None:
+    """Fetch a remote image off the event loop."""
+    return await asyncio.to_thread(_fetch_image_sync, url)
 
 
 def _available_commands() -> list[AvailableCommand]:
@@ -593,7 +652,7 @@ class SqwakvoxACPAgent:
                         session_id, UserMessageChunk(content=TextContentBlock(text=text))
                     )
                 elif role == "agent":
-                    await self._send_agent_text(session_id, text)
+                    await self._send_agent_reply(session_id, text)
                 else:
                     await self._send_thought(session_id, text)
 
@@ -635,6 +694,30 @@ class SqwakvoxACPAgent:
     # ------------------------------------------------------------------ #
     # Modes & Configuration Options
     # ------------------------------------------------------------------ #
+    async def _set_domain_mode(
+        self,
+        session_id: str,
+        state: _ACPSessionState,
+        domain_id: str,
+        *,
+        param_name: str,
+    ) -> None:
+        valid_domains = {d["domain_id"] for d in self._session.list_domains()}
+        if domain_id not in valid_domains:
+            raise RequestError.invalid_params(
+                {param_name: f"Unknown domain '{domain_id}'. Available: {sorted(valid_domains)}"}
+            )
+        state.domain_id = domain_id
+        await self._send_update(session_id, CurrentModeUpdate(current_mode_id=domain_id))
+
+    async def _emit_config_update(
+        self, session_id: str, state: _ACPSessionState
+    ) -> list[Any]:
+        state.updated_at = _utc_now_iso()
+        options = self._build_config_options(state)
+        await self._send_update(session_id, ConfigOptionUpdate(config_options=options))
+        return options
+
     async def set_session_mode(
         self,
         session_id: str,
@@ -643,17 +726,8 @@ class SqwakvoxACPAgent:
     ) -> SetSessionModeResponse:
         del kwargs
         state = self._require_session(session_id)
-        valid_domains = {d["domain_id"] for d in self._session.list_domains()}
-        if mode_id not in valid_domains:
-            raise RequestError.invalid_params(
-                {"modeId": f"Unknown domain '{mode_id}'. Available: {sorted(valid_domains)}"}
-            )
-        state.domain_id = mode_id
-        state.updated_at = _utc_now_iso()
-        await self._send_update(session_id, CurrentModeUpdate(current_mode_id=mode_id))
-        await self._send_update(
-            session_id, ConfigOptionUpdate(config_options=self._build_config_options(state))
-        )
+        await self._set_domain_mode(session_id, state, mode_id, param_name="modeId")
+        await self._emit_config_update(session_id, state)
         return SetSessionModeResponse()
 
     async def set_config_option(
@@ -667,13 +741,7 @@ class SqwakvoxACPAgent:
         state = self._require_session(session_id)
         str_value = str(value)
         if config_id == "mode":
-            valid_domains = {d["domain_id"] for d in self._session.list_domains()}
-            if str_value not in valid_domains:
-                raise RequestError.invalid_params(
-                    {"value": f"Unknown domain '{str_value}'. Available: {sorted(valid_domains)}"}
-                )
-            state.domain_id = str_value
-            await self._send_update(session_id, CurrentModeUpdate(current_mode_id=str_value))
+            await self._set_domain_mode(session_id, state, str_value, param_name="value")
         elif config_id == "model":
             valid_models = {m["model_id"] for m in self._session.list_models()}
             if str_value not in valid_models:
@@ -686,9 +754,7 @@ class SqwakvoxACPAgent:
         else:
             raise RequestError.invalid_params({"configId": f"Unknown config option '{config_id}'."})
 
-        state.updated_at = _utc_now_iso()
-        options = self._build_config_options(state)
-        await self._send_update(session_id, ConfigOptionUpdate(config_options=options))
+        options = await self._emit_config_update(session_id, state)
         return SetSessionConfigOptionResponse(config_options=options)
 
     def _build_modes(self, state: _ACPSessionState) -> SessionModeState:
@@ -853,163 +919,218 @@ class SqwakvoxACPAgent:
         cmd = parts[0].lstrip("/").lower()
         args = parts[1:]
 
-        if cmd == "open":
-            if not args:
-                await self._send_agent_text(
-                    session_id, "Usage: `/open <path-or-url> [financial|swe]`"
-                )
-                return PromptResponse(stop_reason="end_turn")
-            flag_args = {a.lower() for a in args[1:] if a.startswith("-")}
-            pos_args = [a for a in args[1:] if not a.startswith("-")]
-            force_reload = bool(flag_args & {"--reload", "--force", "-f"})
-            source = _resolve_source(args[0], state.cwd)
-            valid_domains = {str(d["domain_id"]) for d in self._session.list_domains()}
-            domain_id = state.domain_id
-            for extra in pos_args:
-                low = extra.strip().lower()
-                if low in ("reload", "force"):
-                    force_reload = True
-                elif low in valid_domains:
-                    domain_id = low
-                else:
-                    await self._send_agent_text(
-                        session_id,
-                        f"Unknown domain `{extra}`. Available domains: "
-                        f"{', '.join(f'`{d}`' for d in sorted(valid_domains))}.",
-                    )
-                    return PromptResponse(stop_reason="end_turn")
-
-            already_same_domain = (
-                source in self._session.loaded_documents
-                and self._session.domain_of(source) == domain_id
-            )
-            await self._open_or_activate(
-                session_id,
-                state,
-                source,
-                domain_id,
-                force_open=force_reload or not already_same_domain,
-                show_preview=not self._client_has_document_canvas,
-            )
-            return PromptResponse(stop_reason="end_turn")
-
-        if cmd in ("show", "view", "read"):
-            if not self._session.active_source():
-                await self._send_agent_text(
-                    session_id, "No active document loaded. Use `/open <path-or-url>` first."
-                )
-                return PromptResponse(stop_reason="end_turn")
-            flags = {a.lower() for a in args}
-            full = bool(flags & {"full", "all"})
-            rendered = "rendered" in flags
-            detail = self._session.document_detail(include_text=True, include_rendered=rendered)
-            content = _format_document_content(
-                detail,
-                rendered=rendered,
-                max_chars=None if full else DEFAULT_SHOW_CHARS,
-            )
-            await self._send_long_agent_text(session_id, content)
-            return PromptResponse(stop_reason="end_turn")
-
-        if cmd == "docs":
-            await self._send_agent_text(session_id, _format_docs(self._session.documents()))
-            return PromptResponse(stop_reason="end_turn")
-
-        if cmd == "switch":
-            if not args:
-                await self._send_agent_text(session_id, "Usage: `/switch <index-or-source>`")
-                return PromptResponse(stop_reason="end_turn")
-            target = self._resolve_doc_target(args[0])
-            if target and self._session.activate(target):
-                docs_summary = _format_docs(self._session.documents())
-                await self._send_agent_text(
-                    session_id,
-                    f"Switched active document to `{self._session.active_document_name()}`.\n\n"
-                    f"{docs_summary}",
-                )
-            else:
-                await self._send_agent_text(
-                    session_id, f"Could not find open document `{args[0]}`."
-                )
-            return PromptResponse(stop_reason="end_turn")
-
-        if cmd == "close":
-            target = self._resolve_doc_target(args[0]) if args else self._session.active_source()
-            if target and self._session.close_document(target):
-                docs_summary = _format_docs(self._session.documents())
-                await self._send_agent_text(session_id, f"Closed `{target}`.\n\n{docs_summary}")
-            else:
-                await self._send_agent_text(session_id, "No matching open document to close.")
-            return PromptResponse(stop_reason="end_turn")
-
-        if cmd == "page":
-            if not args:
-                await self._send_agent_text(session_id, "Usage: `/page <page-number>`")
-                return PromptResponse(stop_reason="end_turn")
-            try:
-                page = int(args[0])
-            except ValueError:
-                await self._send_agent_text(session_id, f"Invalid page number: `{args[0]}`.")
-                return PromptResponse(stop_reason="end_turn")
-            return await self._run_seek_page(session_id, state, page)
-
-        if cmd == "more":
-            direction = args[0].lower() if args else "down"
-            return await self._run_load_more(session_id, state, direction)
-
-        if cmd == "validate":
-            return await self._run_cross_validate(session_id, state)
-
-        if cmd == "search":
-            if not args:
-                await self._send_agent_text(session_id, "Usage: `/search <query>`")
-                return PromptResponse(stop_reason="end_turn")
-            query = " ".join(args)
-            chunks = self._session.search_chunks(query)
-            await self._send_agent_text(session_id, _format_chunks(query, chunks))
-            return PromptResponse(stop_reason="end_turn")
-
-        if cmd == "skills":
-            skills = self._session.list_skills("swe")
-            await self._send_agent_text(session_id, _format_skills(skills))
-            return PromptResponse(stop_reason="end_turn")
-
-        if cmd == "clear":
-            if self._session.clear_chat():
-                await self._send_agent_text(session_id, "Cleared chat history for active document.")
-            else:
-                await self._send_agent_text(session_id, "No active document to clear chat for.")
-            return PromptResponse(stop_reason="end_turn")
-
-        if cmd in ("model", "models"):
-            return await self._handle_model_command(session_id, state, args)
-
-        if cmd in ("key", "keys"):
-            return await self._handle_key_command(session_id, state, args)
-
-        if cmd == "status":
-            await self._send_agent_text(
-                session_id,
-                _format_status(self._session.snapshot(), state.domain_id, state),
-            )
-            return PromptResponse(stop_reason="end_turn")
-
-        if cmd == "help":
-            lines = ["### Sqwakvox ACP Commands", ""]
-            for available in _available_commands():
-                hint = (
-                    f" `{available.input.root.hint}`"
-                    if available.input is not None and available.input.root.hint
-                    else ""
-                )
-                lines.append(f"- `/{available.name}`{hint} — {available.description}")
-            await self._send_agent_text(session_id, "\n".join(lines))
-            return PromptResponse(stop_reason="end_turn")
+        handlers: dict[
+            str, Callable[[str, _ACPSessionState, list[str]], Awaitable[PromptResponse]]
+        ] = {
+            "open": self._cmd_open,
+            "show": self._cmd_show,
+            "view": self._cmd_show,
+            "read": self._cmd_show,
+            "docs": self._cmd_docs,
+            "switch": self._cmd_switch,
+            "close": self._cmd_close,
+            "page": self._cmd_page,
+            "more": self._cmd_more,
+            "validate": self._cmd_validate,
+            "search": self._cmd_search,
+            "skills": self._cmd_skills,
+            "clear": self._cmd_clear,
+            "model": self._handle_model_command,
+            "models": self._handle_model_command,
+            "key": self._handle_key_command,
+            "keys": self._handle_key_command,
+            "status": self._cmd_status,
+            "help": self._cmd_help,
+        }
+        handler = handlers.get(cmd)
+        if handler is not None:
+            return await handler(session_id, state, args)
 
         await self._send_agent_text(
             session_id,
             f"Unknown command `/{cmd}`. Use `/help` to list available Sqwakvox commands.",
         )
+        return PromptResponse(stop_reason="end_turn")
+
+    async def _cmd_open(
+        self, session_id: str, state: _ACPSessionState, args: list[str]
+    ) -> PromptResponse:
+        if not args:
+            await self._send_agent_text(
+                session_id, "Usage: `/open <path-or-url> [financial|swe]`"
+            )
+            return PromptResponse(stop_reason="end_turn")
+        flag_args = {a.lower() for a in args[1:] if a.startswith("-")}
+        pos_args = [a for a in args[1:] if not a.startswith("-")]
+        force_reload = bool(flag_args & {"--reload", "--force", "-f"})
+        source = _resolve_source(args[0], state.cwd)
+        valid_domains = {str(d["domain_id"]) for d in self._session.list_domains()}
+        domain_id = state.domain_id
+        for extra in pos_args:
+            low = extra.strip().lower()
+            if low in ("reload", "force"):
+                force_reload = True
+            elif low in valid_domains:
+                domain_id = low
+            else:
+                await self._send_agent_text(
+                    session_id,
+                    f"Unknown domain `{extra}`. Available domains: "
+                    f"{', '.join(f'`{d}`' for d in sorted(valid_domains))}.",
+                )
+                return PromptResponse(stop_reason="end_turn")
+
+        already_same_domain = (
+            source in self._session.loaded_documents
+            and self._session.domain_of(source) == domain_id
+        )
+        await self._open_or_activate(
+            session_id,
+            state,
+            source,
+            domain_id,
+            force_open=force_reload or not already_same_domain,
+            show_preview=not self._client_has_document_canvas,
+        )
+        return PromptResponse(stop_reason="end_turn")
+
+    async def _cmd_show(
+        self, session_id: str, state: _ACPSessionState, args: list[str]
+    ) -> PromptResponse:
+        del state
+        if not self._session.active_source():
+            await self._send_agent_text(
+                session_id, "No active document loaded. Use `/open <path-or-url>` first."
+            )
+            return PromptResponse(stop_reason="end_turn")
+        flags = {a.lower() for a in args}
+        full = bool(flags & {"full", "all"})
+        rendered = "rendered" in flags
+        detail = self._session.document_detail(include_text=True, include_rendered=rendered)
+        content = _format_document_content(
+            detail,
+            rendered=rendered,
+            max_chars=None if full else DEFAULT_SHOW_CHARS,
+        )
+        await self._send_long_agent_text(session_id, content)
+        return PromptResponse(stop_reason="end_turn")
+
+    async def _cmd_docs(
+        self, session_id: str, state: _ACPSessionState, args: list[str]
+    ) -> PromptResponse:
+        del state, args
+        await self._send_agent_text(session_id, _format_docs(self._session.documents()))
+        return PromptResponse(stop_reason="end_turn")
+
+    async def _cmd_switch(
+        self, session_id: str, state: _ACPSessionState, args: list[str]
+    ) -> PromptResponse:
+        del state
+        if not args:
+            await self._send_agent_text(session_id, "Usage: `/switch <index-or-source>`")
+            return PromptResponse(stop_reason="end_turn")
+        target = self._resolve_doc_target(args[0])
+        if target and self._session.activate(target):
+            docs_summary = _format_docs(self._session.documents())
+            await self._send_agent_text(
+                session_id,
+                f"Switched active document to `{self._session.active_document_name()}`.\n\n"
+                f"{docs_summary}",
+            )
+        else:
+            await self._send_agent_text(session_id, f"Could not find open document `{args[0]}`.")
+        return PromptResponse(stop_reason="end_turn")
+
+    async def _cmd_close(
+        self, session_id: str, state: _ACPSessionState, args: list[str]
+    ) -> PromptResponse:
+        del state
+        target = self._resolve_doc_target(args[0]) if args else self._session.active_source()
+        if target and self._session.close_document(target):
+            docs_summary = _format_docs(self._session.documents())
+            await self._send_agent_text(session_id, f"Closed `{target}`.\n\n{docs_summary}")
+        else:
+            await self._send_agent_text(session_id, "No matching open document to close.")
+        return PromptResponse(stop_reason="end_turn")
+
+    async def _cmd_page(
+        self, session_id: str, state: _ACPSessionState, args: list[str]
+    ) -> PromptResponse:
+        if not args:
+            await self._send_agent_text(session_id, "Usage: `/page <page-number>`")
+            return PromptResponse(stop_reason="end_turn")
+        try:
+            page = int(args[0])
+        except ValueError:
+            await self._send_agent_text(session_id, f"Invalid page number: `{args[0]}`.")
+            return PromptResponse(stop_reason="end_turn")
+        return await self._run_seek_page(session_id, state, page)
+
+    async def _cmd_more(
+        self, session_id: str, state: _ACPSessionState, args: list[str]
+    ) -> PromptResponse:
+        direction = args[0].lower() if args else "down"
+        return await self._run_load_more(session_id, state, direction)
+
+    async def _cmd_validate(
+        self, session_id: str, state: _ACPSessionState, args: list[str]
+    ) -> PromptResponse:
+        del args
+        return await self._run_cross_validate(session_id, state)
+
+    async def _cmd_search(
+        self, session_id: str, state: _ACPSessionState, args: list[str]
+    ) -> PromptResponse:
+        del state
+        if not args:
+            await self._send_agent_text(session_id, "Usage: `/search <query>`")
+            return PromptResponse(stop_reason="end_turn")
+        query = " ".join(args)
+        chunks = self._session.search_chunks(query)
+        await self._send_agent_text(session_id, _format_chunks(query, chunks))
+        return PromptResponse(stop_reason="end_turn")
+
+    async def _cmd_skills(
+        self, session_id: str, state: _ACPSessionState, args: list[str]
+    ) -> PromptResponse:
+        del state, args
+        skills = self._session.list_skills("swe")
+        await self._send_agent_text(session_id, _format_skills(skills))
+        return PromptResponse(stop_reason="end_turn")
+
+    async def _cmd_clear(
+        self, session_id: str, state: _ACPSessionState, args: list[str]
+    ) -> PromptResponse:
+        del state, args
+        if self._session.clear_chat():
+            await self._send_agent_text(session_id, "Cleared chat history for active document.")
+        else:
+            await self._send_agent_text(session_id, "No active document to clear chat for.")
+        return PromptResponse(stop_reason="end_turn")
+
+    async def _cmd_status(
+        self, session_id: str, state: _ACPSessionState, args: list[str]
+    ) -> PromptResponse:
+        del args
+        await self._send_agent_text(
+            session_id,
+            _format_status(self._session.snapshot(), state.domain_id, state),
+        )
+        return PromptResponse(stop_reason="end_turn")
+
+    async def _cmd_help(
+        self, session_id: str, state: _ACPSessionState, args: list[str]
+    ) -> PromptResponse:
+        del state, args
+        lines = ["### Sqwakvox ACP Commands", ""]
+        for available in _available_commands():
+            hint = (
+                f" `{available.input.root.hint}`"
+                if available.input is not None and available.input.root.hint
+                else ""
+            )
+            lines.append(f"- `/{available.name}`{hint} — {available.description}")
+        await self._send_agent_text(session_id, "\n".join(lines))
         return PromptResponse(stop_reason="end_turn")
 
     async def _handle_model_command(
@@ -1054,12 +1175,9 @@ class SqwakvoxACPAgent:
             return PromptResponse(stop_reason="end_turn")
 
         state.model_id = target
-        state.updated_at = _utc_now_iso()
         # Keep the shared DocSession default in sync for other presenters.
         self._session.set_credentials(target, "")
-        await self._send_update(
-            session_id, ConfigOptionUpdate(config_options=self._build_config_options(state))
-        )
+        await self._emit_config_update(session_id, state)
 
         provider = _provider_of(target)
         suffix = ""
@@ -1109,10 +1227,7 @@ class SqwakvoxACPAgent:
             else:
                 state.api_keys.clear()
                 message = "Cleared all session API keys."
-            state.updated_at = _utc_now_iso()
-            await self._send_update(
-                session_id, ConfigOptionUpdate(config_options=self._build_config_options(state))
-            )
+            await self._emit_config_update(session_id, state)
             await self._send_agent_text(session_id, message)
             return PromptResponse(stop_reason="end_turn")
 
@@ -1147,10 +1262,7 @@ class SqwakvoxACPAgent:
             return PromptResponse(stop_reason="end_turn")
 
         state.api_keys[provider] = key
-        state.updated_at = _utc_now_iso()
-        await self._send_update(
-            session_id, ConfigOptionUpdate(config_options=self._build_config_options(state))
-        )
+        await self._emit_config_update(session_id, state)
         await self._send_agent_text(
             session_id,
             f"Stored the `{provider}` API key for this session "
@@ -1172,6 +1284,37 @@ class SqwakvoxACPAgent:
     # ------------------------------------------------------------------ #
     # DocSession Job Bridges (with Live ACP Tool-Call & Event Streaming)
     # ------------------------------------------------------------------ #
+    async def _run_tool_job(
+        self,
+        session_id: str,
+        state: _ACPSessionState,
+        *,
+        prefix: str,
+        title: str,
+        kind: ToolKind,
+        job_fn: Callable[[], Job],
+        fail_label: str,
+        require_active: bool = True,
+    ) -> tuple[dict[str, Any], str] | PromptResponse:
+        if require_active and not self._session.active_source():
+            await self._send_agent_text(session_id, "No active document loaded.")
+            return PromptResponse(stop_reason="end_turn")
+        tool_id = f"{prefix}-{uuid.uuid4().hex[:8]}"
+        await self._send_tool_start(session_id, tool_id, title, kind=kind)
+        job = job_fn()
+        result, cancelled = await self._await_job_with_events(
+            session_id, state, job, forward_chat=False
+        )
+        if cancelled:
+            await self._send_tool_done(session_id, tool_id, "failed", "Cancelled.")
+            return PromptResponse(stop_reason="cancelled")
+        if not result.get("ok"):
+            err = str(result.get("error") or f"{fail_label}.")
+            await self._send_tool_done(session_id, tool_id, "failed", err)
+            await self._send_agent_text(session_id, f"{fail_label}: {err}")
+            return PromptResponse(stop_reason="end_turn")
+        return result, tool_id
+
     async def _open_or_activate(
         self,
         session_id: str,
@@ -1199,23 +1342,19 @@ class SqwakvoxACPAgent:
                 await self._send_active_document(session_id, max_chars=OPEN_PREVIEW_CHARS)
             return True
 
-        tool_id = f"open-{uuid.uuid4().hex[:8]}"
-        await self._send_tool_start(
-            session_id, tool_id, f"Open document ({domain_id}): {Path(source).name}", kind="read"
+        outcome = await self._run_tool_job(
+            session_id,
+            state,
+            prefix="open",
+            title=f"Open document ({domain_id}): {Path(source).name}",
+            kind="read",
+            job_fn=lambda: self._session.open_document(source, domain_id=domain_id),
+            fail_label=f"Failed to open `{source}`",
+            require_active=False,
         )
-        job = self._session.open_document(source, domain_id=domain_id)
-        result, cancelled = await self._await_job_with_events(
-            session_id, state, job, forward_chat=False
-        )
-        if cancelled:
-            await self._send_tool_done(session_id, tool_id, "failed", "Cancelled.")
+        if isinstance(outcome, PromptResponse):
             return False
-
-        if not result.get("ok"):
-            err = str(result.get("error") or "Failed to open document.")
-            await self._send_tool_done(session_id, tool_id, "failed", err)
-            await self._send_agent_text(session_id, f"Failed to open `{source}`: {err}")
-            return False
+        result, tool_id = outcome
 
         file_name = str(result.get("file_name") or Path(source).name)
         state.title = file_name
@@ -1234,23 +1373,18 @@ class SqwakvoxACPAgent:
     async def _run_seek_page(
         self, session_id: str, state: _ACPSessionState, page: int
     ) -> PromptResponse:
-        if not self._session.active_source():
-            await self._send_agent_text(session_id, "No active document loaded.")
-            return PromptResponse(stop_reason="end_turn")
-        tool_id = f"seek-{uuid.uuid4().hex[:8]}"
-        await self._send_tool_start(session_id, tool_id, f"Seek to page {page}", kind="read")
-        job = self._session.seek_page(page=page)
-        result, cancelled = await self._await_job_with_events(
-            session_id, state, job, forward_chat=False
+        outcome = await self._run_tool_job(
+            session_id,
+            state,
+            prefix="seek",
+            title=f"Seek to page {page}",
+            kind="read",
+            job_fn=lambda: self._session.seek_page(page=page),
+            fail_label="Seek failed",
         )
-        if cancelled:
-            await self._send_tool_done(session_id, tool_id, "failed", "Cancelled.")
-            return PromptResponse(stop_reason="cancelled")
-        if not result.get("ok"):
-            err = str(result.get("error") or "Seek failed.")
-            await self._send_tool_done(session_id, tool_id, "failed", err)
-            await self._send_agent_text(session_id, f"Seek failed: {err}")
-            return PromptResponse(stop_reason="end_turn")
+        if isinstance(outcome, PromptResponse):
+            return outcome
+        result, tool_id = outcome
         page_str = _format_page_range(result.get("page_range") or {})
         file_name = result.get("file_name", "")
         msg = (
@@ -1269,28 +1403,23 @@ class SqwakvoxACPAgent:
         self, session_id: str, state: _ACPSessionState, direction: str
     ) -> PromptResponse:
         active_source = self._session.active_source()
-        if not active_source:
-            await self._send_agent_text(session_id, "No active document loaded.")
-            return PromptResponse(stop_reason="end_turn")
-        loaded_before = self._session.loaded_documents.get(active_source)
+        loaded_before = (
+            self._session.loaded_documents.get(active_source) if active_source else None
+        )
         prev_len = len(loaded_before.structured.raw_markdown or "") if loaded_before else 0
 
-        tool_id = f"more-{uuid.uuid4().hex[:8]}"
-        await self._send_tool_start(
-            session_id, tool_id, f"Load more pages ({direction})", kind="read"
+        outcome = await self._run_tool_job(
+            session_id,
+            state,
+            prefix="more",
+            title=f"Load more pages ({direction})",
+            kind="read",
+            job_fn=lambda: self._session.load_more(direction=direction),
+            fail_label="Load more failed",
         )
-        job = self._session.load_more(direction=direction)
-        result, cancelled = await self._await_job_with_events(
-            session_id, state, job, forward_chat=False
-        )
-        if cancelled:
-            await self._send_tool_done(session_id, tool_id, "failed", "Cancelled.")
-            return PromptResponse(stop_reason="cancelled")
-        if not result.get("ok"):
-            err = str(result.get("error") or "Load more failed.")
-            await self._send_tool_done(session_id, tool_id, "failed", err)
-            await self._send_agent_text(session_id, f"Load more failed: {err}")
-            return PromptResponse(stop_reason="end_turn")
+        if isinstance(outcome, PromptResponse):
+            return outcome
+        result, tool_id = outcome
         page_str = _format_page_range(result.get("page_range") or {})
         added = result.get("pages_added", 0)
         active_name = self._session.active_document_name()
@@ -1337,25 +1466,18 @@ class SqwakvoxACPAgent:
         await self._send_long_agent_text(session_id, f"\n\n{content}")
 
     async def _run_cross_validate(self, session_id: str, state: _ACPSessionState) -> PromptResponse:
-        if not self._session.active_source():
-            await self._send_agent_text(session_id, "No active document loaded.")
-            return PromptResponse(stop_reason="end_turn")
-        tool_id = f"cv-{uuid.uuid4().hex[:8]}"
-        await self._send_tool_start(
-            session_id, tool_id, "Cross-validate financial tables", kind="execute"
+        outcome = await self._run_tool_job(
+            session_id,
+            state,
+            prefix="cv",
+            title="Cross-validate financial tables",
+            kind="execute",
+            job_fn=lambda: self._session.cross_validate(),
+            fail_label="Cross-validation failed",
         )
-        job = self._session.cross_validate()
-        result, cancelled = await self._await_job_with_events(
-            session_id, state, job, forward_chat=False
-        )
-        if cancelled:
-            await self._send_tool_done(session_id, tool_id, "failed", "Cancelled.")
-            return PromptResponse(stop_reason="cancelled")
-        if not result.get("ok"):
-            err = str(result.get("error") or "Cross-validation failed.")
-            await self._send_tool_done(session_id, tool_id, "failed", err)
-            await self._send_agent_text(session_id, f"Cross-validation failed: {err}")
-            return PromptResponse(stop_reason="end_turn")
+        if isinstance(outcome, PromptResponse):
+            return outcome
+        result, tool_id = outcome
         report = _format_validation(result.get("results") or [])
         await self._send_tool_done(session_id, tool_id, "completed", report)
         await self._send_agent_text(session_id, report)
@@ -1421,7 +1543,7 @@ class SqwakvoxACPAgent:
                     if not body:
                         continue
                     if role == "agent":
-                        await self._send_agent_text(session_id, body)
+                        await self._send_agent_reply(session_id, body)
                     elif role == "system":
                         level = entry.get("level")
                         if level == "error":
@@ -1513,6 +1635,32 @@ class SqwakvoxACPAgent:
             session_id,
             AgentMessageChunk(content=TextContentBlock(text=text)),
         )
+
+    async def _send_agent_reply(self, session_id: str, text: str) -> None:
+        """Send agent prose, converting Markdown image links into ACP image blocks."""
+        pos = 0
+        for match in _MARKDOWN_IMAGE_RE.finditer(text):
+            if match.start() > pos:
+                await self._send_agent_text(session_id, text[pos : match.start()])
+            url = match.group(2)
+            fetched = await _fetch_image(url)
+            if fetched is None:
+                await self._send_agent_text(session_id, match.group(0))
+            else:
+                data, mime_type = fetched
+                await self._send_update(
+                    session_id,
+                    AgentMessageChunk(
+                        content=ImageContentBlock(
+                            data=base64.b64encode(data).decode("ascii"),
+                            mime_type=mime_type,
+                            uri=url,
+                        )
+                    ),
+                )
+            pos = match.end()
+        if pos < len(text):
+            await self._send_agent_text(session_id, text[pos:])
 
     async def _send_long_agent_text(self, session_id: str, text: str) -> None:
         """Stream *text* across newline-aligned chunks for smooth ACP rendering."""

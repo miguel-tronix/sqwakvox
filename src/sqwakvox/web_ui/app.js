@@ -222,10 +222,7 @@ function handleBackendReset(session) {
   toast("Backend restarted after inactivity. On-screen content preserved.");
 }
 
-async function refreshSession() {
-  const data = await callTool("sqwakvox_presenter_status");
-  const session = data.session;
-  if (!session) return;
+async function applySessionSnapshot(session, { preserveActive = false, syncMcpServers = false } = {}) {
   const hadRenderedContent = Boolean(state.renderedSource);
   const serverReset =
     (typeof session.seq === "number" && session.seq < state.lastSeq) ||
@@ -242,15 +239,24 @@ async function refreshSession() {
     state.backendReset = false;
   }
   state.documents = session.documents || [];
-  if (session.active_source || !state.activeSource) {
+  if (!preserveActive || session.active_source || !state.activeSource) {
     state.activeSource = session.active_source;
   }
   renderDocuments();
-  renderMcpServers(session.mcp_servers || []);
+  if (syncMcpServers) {
+    renderMcpServers(session.mcp_servers || []);
+  }
   renderPager();
   if (state.activeSource !== state.renderedSource) {
     await Promise.all([renderDocument(state.activeSource), renderChat(state.activeSource)]);
   }
+}
+
+async function refreshSession() {
+  const data = await callTool("sqwakvox_presenter_status");
+  const session = data.session;
+  if (!session) return;
+  await applySessionSnapshot(session, { preserveActive: true, syncMcpServers: true });
 }
 
 /* ------------------------------------------------------------ documents --- */
@@ -641,7 +647,7 @@ function renderChat(source = state.activeSource) {
 }
 
 function appendInlineMarkdown(parent, text) {
-  const tokenRe = /(`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*|\[[^\]]+\]\(https?:\/\/[^)\s]+\))/g;
+  const tokenRe = /(`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*|!\[[^\]]*\]\(https?:\/\/[^)\s]+\)|\[[^\]]+\]\(https?:\/\/[^)\s]+\))/g;
   let last = 0;
   for (const match of text.matchAll(tokenRe)) {
     if (match.index > last) parent.append(document.createTextNode(text.slice(last, match.index)));
@@ -652,6 +658,13 @@ function appendInlineMarkdown(parent, text) {
       parent.append(el("strong", { textContent: tok.slice(2, -2) }));
     } else if (tok.startsWith("*")) {
       parent.append(el("em", { textContent: tok.slice(1, -1) }));
+    } else if (tok.startsWith("![")) {
+      const m = tok.match(/^!\[([^\]]*)\]\(([^)]+)\)$/);
+      if (m) {
+        parent.append(el("img", { src: m[2], alt: m[1], loading: "lazy" }));
+      } else {
+        parent.append(document.createTextNode(tok));
+      }
     } else {
       const m = tok.match(/^\[([^\]]+)\]\(([^)]+)\)$/);
       if (m) {
@@ -897,28 +910,13 @@ async function handleEvent(kind, payload) {
     case "hello": {
       const session = payload.session || data.session;
       if (session) {
-        const hadRenderedContent = Boolean(state.renderedSource);
-        const serverReset =
-          (typeof session.seq === "number" && session.seq < state.lastSeq) ||
-          (hadRenderedContent && (!session.documents || session.documents.length === 0));
-        if (typeof session.seq === "number") {
-          state.lastSeq = serverReset ? session.seq : Math.max(state.lastSeq, session.seq);
+        await applySessionSnapshot(session);
+      } else {
+        renderDocuments();
+        renderPager();
+        if (state.activeSource !== state.renderedSource) {
+          await Promise.all([renderDocument(state.activeSource), renderChat(state.activeSource)]);
         }
-        state.session = session;
-        if (serverReset && hadRenderedContent) {
-          handleBackendReset(session);
-          break;
-        }
-        if (session.documents && session.documents.length > 0) {
-          state.backendReset = false;
-        }
-        state.documents = session.documents || [];
-        state.activeSource = session.active_source;
-      }
-      renderDocuments();
-      renderPager();
-      if (state.activeSource !== state.renderedSource) {
-        await Promise.all([renderDocument(state.activeSource), renderChat(state.activeSource)]);
       }
       break;
     }

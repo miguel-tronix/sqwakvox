@@ -22,22 +22,22 @@ from sqwakvox.domains.base import (
 from sqwakvox.guardrails import extract_data_store as extract_data_store
 from sqwakvox.models import StructuredDocument
 
-STANDARD_SYSTEM_INSTRUCTIONS_TEMPLATE = Template(
+_IMAGE_NOTE = (
+    "When a tool returns an image URL (for example a generated chart), "
+    "include it in your answer as a Markdown image: ![description](url).\n"
+)
+
+_SYSTEM_PROMPT = (
     "You are a helpful Financial Document Assistant.\n"
-    "Always ground your answers in the document context provided below.\n\n"
+    "Always ground your answers in the document context provided below.\n" + _IMAGE_NOTE + "\n"
     "--- DOCUMENT CONTEXT ---\n"
     "{{ context }}\n"
     "------------------------"
 )
 
-UNIFIED_USER_PROMPT_TEMPLATE = Template(
-    "You are a helpful Financial Document Assistant.\n"
-    "Always ground your answers in the document context provided below.\n\n"
-    "--- DOCUMENT CONTEXT ---\n"
-    "{{ context }}\n"
-    "------------------------\n\n"
-    "{{ prompt }}"
-)
+STANDARD_SYSTEM_INSTRUCTIONS_TEMPLATE = Template(_SYSTEM_PROMPT)
+
+UNIFIED_USER_PROMPT_TEMPLATE = Template(_SYSTEM_PROMPT + "\n\n{{ prompt }}")
 
 
 def _validate_output(text: str, data_store: dict[str, object]) -> OutputGuardrailResult:
