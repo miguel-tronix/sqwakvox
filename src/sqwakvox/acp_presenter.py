@@ -507,6 +507,8 @@ class _ACPSessionState:
     active_job_id: str | None = None
     active_task: asyncio.Task[PromptResponse] | None = None
     cancelled: bool = False
+    #: Document sources whose saved chat history has already been replayed in this session.
+    replayed_sources: set[str] = field(default_factory=set)
 
 
 class SqwakvoxACPAgent:
@@ -528,6 +530,7 @@ class SqwakvoxACPAgent:
         self._sessions: dict[str, _ACPSessionState] = {}
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._client_has_document_canvas: bool = False
+        self._client_wants_history_replay: bool = False
 
     @property
     def session(self) -> DocSession:
@@ -555,8 +558,10 @@ class SqwakvoxACPAgent:
             if meta is None and hasattr(client_capabilities, "model_dump"):
                 with contextlib.suppress(Exception):
                     meta = client_capabilities.model_dump(by_alias=True).get("_meta")
-            if isinstance(meta, dict) and "_document" in meta:
+            doc_meta = meta.get("_document") if isinstance(meta, dict) else None
+            if isinstance(doc_meta, dict):
                 has_doc_meta = True
+                self._client_wants_history_replay = bool(doc_meta.get("historyReplay"))
         is_gui_client = bool(
             client_info is not None
             and getattr(client_info, "name", "") in ("sqwakvox-gui", "sqwakoxy")
@@ -641,20 +646,10 @@ class SqwakvoxACPAgent:
             self._register_client_mcp_servers(mcp_servers)
 
         # Replay active document chat history so the client restores the transcript.
-        if self._session.active_source():
-            for entry in self._session.chat():
-                role = str(entry.get("role", "system"))
-                text = str(entry.get("text", ""))
-                if not text:
-                    continue
-                if role == "user":
-                    await self._send_update(
-                        session_id, UserMessageChunk(content=TextContentBlock(text=text))
-                    )
-                elif role == "agent":
-                    await self._send_agent_reply(session_id, text)
-                else:
-                    await self._send_thought(session_id, text)
+        active_src = self._session.active_source()
+        if active_src:
+            await self._replay_document_chat(session_id, active_src)
+            state.replayed_sources.add(active_src)
 
         self._schedule_available_commands(session_id)
         return LoadSessionResponse(
@@ -1044,9 +1039,9 @@ class SqwakvoxACPAgent:
     async def _cmd_close(
         self, session_id: str, state: _ACPSessionState, args: list[str]
     ) -> PromptResponse:
-        del state
         target = self._resolve_doc_target(args[0]) if args else self._session.active_source()
         if target and self._session.close_document(target):
+            state.replayed_sources.discard(target)
             docs_summary = _format_docs(self._session.documents())
             await self._send_agent_text(session_id, f"Closed `{target}`.\n\n{docs_summary}")
         else:
@@ -1101,8 +1096,11 @@ class SqwakvoxACPAgent:
     async def _cmd_clear(
         self, session_id: str, state: _ACPSessionState, args: list[str]
     ) -> PromptResponse:
-        del state, args
+        del args
+        active_src = self._session.active_source()
         if self._session.clear_chat():
+            if active_src:
+                state.replayed_sources.discard(active_src)
             await self._send_agent_text(session_id, "Cleared chat history for active document.")
         else:
             await self._send_agent_text(session_id, "No active document to clear chat for.")
@@ -1340,6 +1338,14 @@ class SqwakvoxACPAgent:
                 await self._send_agent_text(session_id, msg)
             if show_preview:
                 await self._send_active_document(session_id, max_chars=OPEN_PREVIEW_CHARS)
+            if (
+                self._client_wants_history_replay
+                and activate
+                and not quiet_if_loaded
+                and source not in state.replayed_sources
+            ):
+                await self._replay_document_chat(session_id, source)
+                state.replayed_sources.add(source)
             return True
 
         outcome = await self._run_tool_job(
@@ -1368,6 +1374,15 @@ class SqwakvoxACPAgent:
         await self._send_agent_text(session_id, summary)
         if show_preview:
             await self._send_active_document(session_id, max_chars=OPEN_PREVIEW_CHARS)
+        replay_source = self._session.active_source() or source
+        if (
+            self._client_wants_history_replay
+            and activate
+            and not quiet_if_loaded
+            and replay_source not in state.replayed_sources
+        ):
+            await self._replay_document_chat(session_id, replay_source)
+            state.replayed_sources.add(replay_source)
         return True
 
     async def _run_seek_page(
@@ -1635,6 +1650,28 @@ class SqwakvoxACPAgent:
             session_id,
             AgentMessageChunk(content=TextContentBlock(text=text)),
         )
+
+    async def _replay_document_chat(self, session_id: str, source: str | None = None) -> int:
+        """Replay persisted chat history for *source* (or the active document)."""
+        target = source or self._session.active_source()
+        if not target:
+            return 0
+        replayed = 0
+        for entry in self._session.chat(target):
+            role = str(entry.get("role", "system"))
+            text = str(entry.get("text", ""))
+            if not text:
+                continue
+            if role == "user":
+                await self._send_update(
+                    session_id, UserMessageChunk(content=TextContentBlock(text=text))
+                )
+            elif role == "agent":
+                await self._send_agent_reply(session_id, text)
+            else:
+                await self._send_thought(session_id, text)
+            replayed += 1
+        return replayed
 
     async def _send_agent_reply(self, session_id: str, text: str) -> None:
         """Send agent prose, converting Markdown image links into ACP image blocks."""
