@@ -46,59 +46,44 @@ def data_dir() -> Path | None:
     return _env_path("SQWAKVOX_DATA_DIR")
 
 
-def skills_base_dir() -> Path:
-    """Return the base directory holding per-domain skills folders."""
-    override = _env_path("SQWAKVOX_SKILLS_DIR")
+def _resolve_optional_dir(env_var: str, data_subdir: str) -> Path | None:
+    override = _env_path(env_var)
     if override is not None:
         return override
     root = data_dir()
     if root is not None:
-        return root / "skills"
-    return Path.cwd() / "skills"
+        return root / data_subdir
+    return None
+
+
+def _resolve_dir(env_var: str, data_subdir: str, fallback: Path) -> Path:
+    resolved = _resolve_optional_dir(env_var, data_subdir)
+    return resolved if resolved is not None else fallback
+
+
+def skills_base_dir() -> Path:
+    """Return the base directory holding per-domain skills folders."""
+    return _resolve_dir("SQWAKVOX_SKILLS_DIR", "skills", Path.cwd() / "skills")
 
 
 def chat_log_dir() -> Path:
     """Return the directory for persisted per-document JSONL chat logs."""
-    override = _env_path("SQWAKVOX_CHAT_LOG_DIR")
-    if override is not None:
-        return override
-    root = data_dir()
-    if root is not None:
-        return root / "chat_logs"
-    return Path.home() / ".sqwakvox_chat_logs"
+    return _resolve_dir("SQWAKVOX_CHAT_LOG_DIR", "chat_logs", Path.home() / ".sqwakvox_chat_logs")
 
 
 def uploads_dir() -> Path:
     """Return the directory for browser-uploaded documents."""
-    override = _env_path("SQWAKVOX_UPLOADS_DIR")
-    if override is not None:
-        return override
-    root = data_dir()
-    if root is not None:
-        return root / "uploads"
-    return Path.home() / ".sqwakvox" / "uploads"
+    return _resolve_dir("SQWAKVOX_UPLOADS_DIR", "uploads", Path.home() / ".sqwakvox" / "uploads")
 
 
 def checkpoints_dir() -> Path | None:
     """Return the directory for durable LangGraph checkpoint backups, or None."""
-    override = _env_path("SQWAKVOX_CHECKPOINTS_DIR")
-    if override is not None:
-        return override
-    root = data_dir()
-    if root is not None:
-        return root / "checkpoints"
-    return None
+    return _resolve_optional_dir("SQWAKVOX_CHECKPOINTS_DIR", "checkpoints")
 
 
 def state_snapshot_dir() -> Path | None:
     """Return the directory for durable SQLite database snapshots, or None."""
-    override = _env_path("SQWAKVOX_STATE_DIR")
-    if override is not None:
-        return override
-    root = data_dir()
-    if root is not None:
-        return root / "state"
-    return None
+    return _resolve_optional_dir("SQWAKVOX_STATE_DIR", "state")
 
 
 def swe_index_dir() -> Path:

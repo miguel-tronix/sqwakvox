@@ -1214,16 +1214,9 @@ class DocSession:
             return {"ok": True, "page_range": self.page_info(source)}
 
         start_page = loaded.rendered_pages + 1
-        if start_page not in loaded.batch_cache:
-            existing_event = loaded.prefetch_events.get(start_page)
-            if existing_event is not None:
-                await existing_event.wait()
-            elif start_page in loaded.pending:
-                await loaded.pending[start_page].wait()
-            else:
-                prefetch = await self._prefetch(source, start_page)
-                if not prefetch.get("ok"):
-                    return prefetch
+        err = await self._ensure_batch_cached(source, loaded, start_page)
+        if err is not None:
+            return err
 
         batch = loaded.batch_cache.pop(start_page, None)
         if batch is None:
@@ -1242,12 +1235,46 @@ class DocSession:
         loaded.structured.tables.extend(batch.tables)
         loaded.rendered_pages = start_page + pages_in_batch - 1
         loaded.next_batch = loaded.rendered_pages // max(1, loaded.batch_size)
-        self._postprocessed_sources.discard(source)
+        page_range = self._refresh_after_slice_change(source, loaded)
+        self._maybe_prefetch_next(source, loaded)
+        return {
+            "ok": True,
+            "direction": "down",
+            "pages_added": pages_in_batch,
+            "page_range": page_range,
+        }
 
+    async def _ensure_batch_cached(
+        self,
+        source: str,
+        loaded: LoadedDocument,
+        start_page: int,
+        *,
+        end_page: int | None = None,
+    ) -> dict[str, Any] | None:
+        if start_page in loaded.batch_cache:
+            return None
+        existing_event = loaded.prefetch_events.get(start_page)
+        if existing_event is not None:
+            await existing_event.wait()
+            return None
+        if start_page in loaded.pending:
+            await loaded.pending[start_page].wait()
+            return None
+        prefetch = await self._prefetch(source, start_page, end_page=end_page)
+        return None if prefetch.get("ok") else prefetch
+
+    def _refresh_after_slice_change(
+        self, source: str, loaded: LoadedDocument
+    ) -> dict[str, Any]:
+        self._postprocessed_sources.discard(source)
         if source == self._active_source:
             self.doc_context = get_domain(loaded.domain_id).context_for(loaded.structured)
-        self._emit(EVENT_RENDER, {"source": source, "page_range": self.page_info(source)})
-        # Keep one PDF slice ahead of what the user has revealed.
+        page_range = self.page_info(source)
+        self._emit(EVENT_RENDER, {"source": source, "page_range": page_range})
+        return page_range
+
+    def _maybe_prefetch_next(self, source: str, loaded: LoadedDocument) -> None:
         if (
             not loaded.total_pages or loaded.rendered_pages < loaded.total_pages
         ) and self._should_prefetch(loaded):
@@ -1256,12 +1283,6 @@ class DocSession:
                 kind="prefetch",
                 source=source,
             )
-        return {
-            "ok": True,
-            "direction": "down",
-            "pages_added": pages_in_batch,
-            "page_range": self.page_info(source),
-        }
 
     async def _load_previous(self, source: str, loaded: LoadedDocument) -> dict[str, Any]:
         """Prepend the PDF slice immediately preceding ``loaded.window_start``."""
@@ -1277,16 +1298,9 @@ class DocSession:
         end_page = loaded.window_start - 1
         start_page = max(1, end_page - batch_size + 1)
 
-        if start_page not in loaded.batch_cache:
-            existing_event = loaded.prefetch_events.get(start_page)
-            if existing_event is not None:
-                await existing_event.wait()
-            elif start_page in loaded.pending:
-                await loaded.pending[start_page].wait()
-            else:
-                prefetch = await self._prefetch(source, start_page, end_page=end_page)
-                if not prefetch.get("ok"):
-                    return prefetch
+        err = await self._ensure_batch_cached(source, loaded, start_page, end_page=end_page)
+        if err is not None:
+            return err
 
         batch = loaded.batch_cache.pop(start_page, None)
         if batch is None:
@@ -1309,11 +1323,7 @@ class DocSession:
             )
         loaded.structured.tables = [*batch.tables, *loaded.structured.tables]
         loaded.window_start = start_page
-        self._postprocessed_sources.discard(source)
-
-        if source == self._active_source:
-            self.doc_context = get_domain(loaded.domain_id).context_for(loaded.structured)
-        self._emit(EVENT_RENDER, {"source": source, "page_range": self.page_info(source)})
+        page_range = self._refresh_after_slice_change(source, loaded)
         # Keep one earlier slice prefetched if the user is paging upward.
         if loaded.window_start > 1 and self._should_prefetch(loaded):
             prev_end = loaded.window_start - 1
@@ -1327,7 +1337,7 @@ class DocSession:
             "ok": True,
             "direction": "up",
             "pages_added": pages_in_batch,
-            "page_range": self.page_info(source),
+            "page_range": page_range,
         }
 
     async def _seek_page(self, source: str, page: int, window: int) -> dict[str, Any]:
@@ -1373,22 +1383,9 @@ class DocSession:
         loaded.structured.raw_markdown = batch.raw_markdown
         loaded.structured.raw_html = batch.raw_html
         loaded.structured.tables = list(batch.tables)
-        self._postprocessed_sources.discard(source)
-
-        if source == self._active_source:
-            self.doc_context = get_domain(loaded.domain_id).context_for(loaded.structured)
-        page_range = self.page_info(source)
-        self._emit(EVENT_RENDER, {"source": source, "page_range": page_range})
+        page_range = self._refresh_after_slice_change(source, loaded)
         self._emit(EVENT_DOCUMENT, {"event": "seeked", "document": self.documents()})
-        # Keep one PDF slice ahead of the newly seeked window.
-        if (
-            not loaded.total_pages or loaded.rendered_pages < loaded.total_pages
-        ) and self._should_prefetch(loaded):
-            self._submit(
-                self._prefetch(source, loaded.rendered_pages + 1),
-                kind="prefetch",
-                source=source,
-            )
+        self._maybe_prefetch_next(source, loaded)
         return {
             "ok": True,
             "source": source,

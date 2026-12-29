@@ -123,21 +123,23 @@ def test_extract_response_nested_chart_dict() -> None:
 
 
 def test_model_provider_supports_system_role() -> None:
-    assert ModelProvider.supports_system_role("gemini:gemini-3.6-flash") is False
-    assert ModelProvider.supports_system_role("gemini:gemini-3.7-flash") is True
-    assert ModelProvider.supports_system_role("gemini:gemini-3.8-flash") is True
-    assert "gemini:gemini-3.5-flash" not in ModelProvider.MAP
-    assert "gemini:gemini-3.5-pro" not in ModelProvider.MAP
+    assert ModelProvider.supports_system_role("gemini:gemini-helium") is True
+    assert ModelProvider.supports_system_role("gemini:gemini-4-hydrogen") is True
+    assert ModelProvider.supports_system_role("gemini:gemini-4-carbon") is True
+    assert "gemini:gemini-3.6-flash" not in ModelProvider.MAP
+    assert "gemini:gemini-3.7-flash" not in ModelProvider.MAP
+    assert "gemini:gemini-3.8-flash" not in ModelProvider.MAP
     assert ModelProvider.supports_system_role("openai:gpt-5.5-high") is True
     assert ModelProvider.supports_system_role("unknown:model") is True
 
 
-def test_render_prompt_gemini_36_flash() -> None:
+def test_render_prompt_without_system_role_support(monkeypatch: pytest.MonkeyPatch) -> None:
     context = "Q4 Net Income: $50M"
     prompt = "What is the net income?"
+    monkeypatch.setattr(ModelProvider, "supports_system_role", lambda _mid: False)
 
     instructions, formatted_prompt = AnyAgentOrchestrator.render_prompt(
-        model_id="gemini:gemini-3.6-flash",
+        model_id="gemini:gemini-helium",
         context=context,
         prompt=prompt,
     )
@@ -154,7 +156,7 @@ def test_render_prompt_standard_model() -> None:
     prompt = "What is the net income?"
 
     instructions, formatted_prompt = AnyAgentOrchestrator.render_prompt(
-        model_id="gemini:gemini-3.8-flash",
+        model_id="gemini:gemini-helium",
         context=context,
         prompt=prompt,
     )
@@ -166,11 +168,14 @@ def test_render_prompt_standard_model() -> None:
 
 
 @patch.object(AnyAgentOrchestrator, "_run_async")
-def test_execute_query_gemini_36(mock_run: AsyncMock) -> None:
+def test_execute_query_without_system_role_support(
+    mock_run: AsyncMock, monkeypatch: pytest.MonkeyPatch
+) -> None:
     mock_run.return_value = "Test response"
+    monkeypatch.setattr(ModelProvider, "supports_system_role", lambda _mid: False)
 
     result = AnyAgentOrchestrator.execute_query(
-        model_id="gemini:gemini-3.6-flash",
+        model_id="gemini:gemini-4-hydrogen",
         api_key="test-key",
         context="Context payload",
         prompt="User question",
@@ -180,7 +185,7 @@ def test_execute_query_gemini_36(mock_run: AsyncMock) -> None:
     assert result == "Test response"
     assert mock_run.called
     kwargs = mock_run.call_args.kwargs
-    assert kwargs["model_id"] == "gemini:gemini-3.6-flash"
+    assert kwargs["model_id"] == "gemini:gemini-4-hydrogen"
     assert kwargs["api_key"] == "test-key"
     assert kwargs["instructions"] is None
     formatted_prompt: str = kwargs["prompt"]
@@ -189,11 +194,11 @@ def test_execute_query_gemini_36(mock_run: AsyncMock) -> None:
 
 
 @patch.object(AnyAgentOrchestrator, "_run_async")
-def test_execute_query_gemini_38(mock_run: AsyncMock) -> None:
+def test_execute_query_gemini_helium(mock_run: AsyncMock) -> None:
     mock_run.return_value = "Test response"
 
     result = AnyAgentOrchestrator.execute_query(
-        model_id="gemini:gemini-3.8-flash",
+        model_id="gemini:gemini-helium",
         api_key="test-key",
         context="Context payload",
         prompt="User question",
@@ -202,7 +207,7 @@ def test_execute_query_gemini_38(mock_run: AsyncMock) -> None:
 
     assert result == "Test response"
     kwargs = mock_run.call_args.kwargs
-    assert kwargs["model_id"] == "gemini:gemini-3.8-flash"
+    assert kwargs["model_id"] == "gemini:gemini-helium"
     assert kwargs["instructions"] is not None
     assert "Context payload" in kwargs["instructions"]
     assert kwargs["prompt"] == "User question"
@@ -257,7 +262,7 @@ async def test_run_direct_model_without_instructions() -> None:
     with patch("any_llm.acompletion", new_callable=AsyncMock) as mock_acompletion:
         mock_acompletion.return_value = fake_response
         res = await AnyAgentOrchestrator._run_direct_model(
-            model_id="gemini:gemini-3.6-flash",
+            model_id="gemini:gemini-4-hydrogen",
             api_key="test-key",
             instructions=None,
             prompt="Combined prompt text",
@@ -266,7 +271,7 @@ async def test_run_direct_model_without_instructions() -> None:
         assert res == "Direct answer"
         mock_acompletion.assert_called_once()
         kwargs = mock_acompletion.call_args.kwargs
-        assert kwargs["model"] == "gemini:gemini-3.6-flash"
+        assert kwargs["model"] == "gemini:gemini-4-hydrogen"
         assert kwargs["api_key"] == "test-key"
         messages = kwargs["messages"]
         assert len(messages) == 1
@@ -283,7 +288,7 @@ async def test_run_direct_model_with_instructions() -> None:
     with patch("any_llm.acompletion", new_callable=AsyncMock) as mock_acompletion:
         mock_acompletion.return_value = fake_response
         res = await AnyAgentOrchestrator._run_direct_model(
-            model_id="gemini:gemini-3.8-flash",
+            model_id="gemini:gemini-helium",
             api_key="test-key",
             instructions="System instructions text",
             prompt="User prompt text",

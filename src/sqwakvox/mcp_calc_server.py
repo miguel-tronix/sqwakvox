@@ -21,7 +21,6 @@ from typing import Any
 import numpy as np
 from fastmcp import FastMCP
 
-from sqwakvox.mcp_http import run_with_http_guard
 from sqwakvox.telemetry import get_telemetry, trace_span
 
 logger = logging.getLogger(__name__)
@@ -549,20 +548,9 @@ def main() -> None:
     client config at ``MCPSse`` / ``MCPStreamableHttp`` with the matching
     host/port and the bearer token header.
     """
-    import argparse
+    from sqwakvox.mcp_http import run_mcp_cli
 
-    parser = argparse.ArgumentParser(description="Sqwakvox calc-stats MCP server")
-    parser.add_argument(
-        "--transport",
-        choices=["stdio", "sse", "http"],
-        default="stdio",
-        help="Transport to use (default: stdio)",
-    )
-    parser.add_argument("--host", default="127.0.0.1", help="Host for sse/http transport")
-    parser.add_argument("--port", type=int, default=8000, help="Port for sse/http transport")
-    args = parser.parse_args()
-
-    run_with_http_guard(mcp, args, server_name="calc")
+    run_mcp_cli(mcp, server_name="calc", description="Sqwakvox calc-stats MCP server")
 
 
 if __name__ == "__main__":

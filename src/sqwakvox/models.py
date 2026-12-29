@@ -93,20 +93,20 @@ class ModelProvider:
                     "friendly_name": "Anthropic Claude 4.6",
                     "supports_system_role": True,
                 },
-                "gemini:gemini-3.8-flash": {
+                "gemini:gemini-helium": {
                     "env_var": "GEMINI_API_KEY",
-                    "friendly_name": "Google Gemini 3.8 Flash",
+                    "friendly_name": "Google Gemini Helium",
                     "supports_system_role": True,
                 },
-                "gemini:gemini-3.7-flash": {
+                "gemini:gemini-4-hydrogen": {
                     "env_var": "GEMINI_API_KEY",
-                    "friendly_name": "Google Gemini 3.7 Flash",
+                    "friendly_name": "Google Gemini 4 Hydrogen",
                     "supports_system_role": True,
                 },
-                "gemini:gemini-3.6-flash": {
+                "gemini:gemini-4-carbon": {
                     "env_var": "GEMINI_API_KEY",
-                    "friendly_name": "Google Gemini 3.6 Flash",
-                    "supports_system_role": False,
+                    "friendly_name": "Google Gemini 4 Carbon",
+                    "supports_system_role": True,
                 },
                 "deepseek:deepseek-v4-flash": {
                     "env_var": "DEEPSEEK_API_KEY",
@@ -147,7 +147,7 @@ class ModelProvider:
         for alt_var, alt_model in (
             ("OPENAI_API_KEY", "openai:gpt-5.5-high"),
             ("ANTHROPIC_API_KEY", "anthropic:claude-4.6"),
-            ("GEMINI_API_KEY", "gemini:gemini-3.8-flash"),
+            ("GEMINI_API_KEY", "gemini:gemini-helium"),
         ):
             val = os.environ.get(alt_var, "").strip()
             if val:
