@@ -26,9 +26,13 @@ const state = {
   lastUploadedFile: null,
   lastUploadedPath: "",
   pageInfo: null,
+  sidebarCollapsed: localStorage.getItem("sqwakvox_sidebar_collapsed") === "1",
   chatCollapsed: localStorage.getItem("sqwakvox_chat_collapsed") === "1",
   theme: localStorage.getItem("sqwakvox_theme") || "sqwakoxui",
   renderedHtml: "",
+  tables: [],
+  activeSheet: 0,
+  tabulator: null,
 };
 
 /* ------------------------------------------------------------------ api --- */
@@ -86,6 +90,12 @@ function setStatus(text) {
   $("status-text").textContent = text;
 }
 
+function setSidebarCollapsed(collapsed) {
+  state.sidebarCollapsed = Boolean(collapsed);
+  $("app").classList.toggle("sidebar-collapsed", state.sidebarCollapsed);
+  localStorage.setItem("sqwakvox_sidebar_collapsed", state.sidebarCollapsed ? "1" : "0");
+}
+
 function setChatCollapsed(collapsed) {
   state.chatCollapsed = Boolean(collapsed);
   $("app").classList.toggle("chat-collapsed", state.chatCollapsed);
@@ -127,6 +137,7 @@ async function boot() {
   }
   $("gate").classList.add("hidden");
   $("app").classList.remove("hidden");
+  setSidebarCollapsed(state.sidebarCollapsed);
   setChatCollapsed(state.chatCollapsed);
   wireEvents();
   await refreshCatalogs();
@@ -556,9 +567,17 @@ function buildHtmlSrcdoc(rawHtml) {
       padding-bottom: 4px;
       border-bottom: 1px solid ${border};
     }
-    table { border-collapse: collapse; width: 100%; margin: 14px 0; font-size: 13px; }
-    th, td { border: 1px solid ${border}; padding: 6px 10px; text-align: left; }
-    th { background: ${surface}; }
+    table {
+      display: block;
+      overflow-x: auto;
+      border-collapse: collapse;
+      width: max-content;
+      min-width: 100%;
+      margin: 14px 0;
+      font-size: 13px;
+    }
+    th, td { border: 1px solid ${border}; padding: 6px 10px; text-align: left; white-space: nowrap; }
+    th { background: ${surface}; position: sticky; top: 0; z-index: 1; }
     pre, code {
       background: ${surface};
       border: 1px solid ${border};
@@ -575,6 +594,103 @@ function buildHtmlSrcdoc(rawHtml) {
     return rawHtml.replace(/<\/head>/i, `${style}</head>`);
   }
   return `<!doctype html><html><head><meta charset="utf-8" />${style}</head><body>${rawHtml}</body></html>`;
+}
+
+function setView(view) {
+  state.view = view;
+  for (const sibling of $("view-tabs").querySelectorAll("button")) {
+    sibling.classList.toggle("active", sibling.dataset.view === view);
+  }
+  const showDoc = state.view === "document";
+  $("document-view").classList.toggle("hidden", !showDoc || Boolean(state.renderedHtml));
+  const htmlView = $("document-html-view");
+  if (htmlView) htmlView.classList.toggle("hidden", !showDoc || !state.renderedHtml);
+  const gridView = $("grid-view");
+  if (gridView) gridView.classList.toggle("hidden", state.view !== "grid");
+  $("agent-view").classList.toggle("hidden", state.view !== "agent");
+  if (state.view === "grid" && state.tabulator && typeof state.tabulator.redraw === "function") {
+    requestAnimationFrame(() => state.tabulator.redraw(true));
+  }
+}
+
+function renderGridSheet(index) {
+  const tableEl = $("grid-table");
+  if (!tableEl) return;
+  if (state.tabulator && typeof state.tabulator.destroy === "function") {
+    state.tabulator.destroy();
+    state.tabulator = null;
+  }
+  tableEl.replaceChildren();
+  const table = state.tables[index];
+  if (!table) return;
+
+  const headersList = Array.isArray(table.headers) ? table.headers : [];
+  const rawRows = Array.isArray(table.rows) ? table.rows : [];
+  const colKeys = headersList.map((h, i) => `col_${i}`);
+  const columns = headersList.map((h, i) => ({
+    title: String(h ?? `Column ${i + 1}`),
+    field: colKeys[i],
+    headerFilter: "input",
+    minWidth: 90,
+  }));
+  const data = rawRows.map((row) => {
+    const rec = {};
+    for (let i = 0; i < colKeys.length; i++) {
+      rec[colKeys[i]] = Array.isArray(row) ? (row[i] ?? "") : "";
+    }
+    return rec;
+  });
+
+  if (typeof window.Tabulator === "function") {
+    state.tabulator = new window.Tabulator(tableEl, {
+      data,
+      columns,
+      layout: "fitData",
+      height: "100%",
+      placeholder: "No rows in this sheet.",
+    });
+  }
+}
+
+function renderGrid(tables, source) {
+  state.tables = Array.isArray(tables) ? tables : [];
+  state.activeSheet = 0;
+  const gridBtn = $("btn-view-grid");
+  const sheetsBar = $("grid-sheets");
+  if (gridBtn) gridBtn.classList.toggle("hidden", state.tables.length === 0);
+
+  if (sheetsBar) {
+    sheetsBar.replaceChildren();
+    sheetsBar.classList.toggle("hidden", state.tables.length <= 1);
+    state.tables.forEach((tbl, idx) => {
+      const btn = el("button", {
+        type: "button",
+        className: idx === 0 ? "active" : "",
+        textContent: tbl.title || tbl.sheet_name || `Table ${idx + 1}`,
+        onclick: () => {
+          state.activeSheet = idx;
+          for (const sib of sheetsBar.querySelectorAll("button")) {
+            sib.classList.toggle("active", sib === btn);
+          }
+          renderGridSheet(idx);
+        },
+      });
+      sheetsBar.append(btn);
+    });
+  }
+
+  if (state.tables.length > 0) {
+    renderGridSheet(0);
+    if (/\.(xlsx|xls|ods|csv)$/i.test(source || "")) {
+      setView("grid");
+    }
+  } else {
+    if (state.tabulator && typeof state.tabulator.destroy === "function") {
+      state.tabulator.destroy();
+      state.tabulator = null;
+    }
+    if (state.view === "grid") setView("document");
+  }
 }
 
 function applyHtmlDocument(rawHtml) {
@@ -600,6 +716,7 @@ async function renderDocument(source = state.activeSource) {
   if (!source) {
     state.renderedSource = null;
     applyHtmlDocument("");
+    renderGrid([], "");
     view.textContent = "Load a document to see it rendered here.";
     return;
   }
@@ -614,6 +731,7 @@ async function renderDocument(source = state.activeSource) {
         applyHtmlDocument("");
         view.textContent = data.document?.rendered || "(empty document)";
       }
+      renderGrid(data.document?.tables || [], source);
       const info = data.document?.page_range;
       state.pageInfo = info ? { ...info, source } : null;
       renderPager();
@@ -622,6 +740,7 @@ async function renderDocument(source = state.activeSource) {
     if (source === state.activeSource) {
       state.renderedSource = null;
       applyHtmlDocument("");
+      renderGrid([], "");
       view.textContent = `Could not render document: ${error.message}`;
     }
   }
@@ -680,6 +799,19 @@ function appendInlineMarkdown(parent, text) {
   if (last < text.length) parent.append(document.createTextNode(text.slice(last)));
 }
 
+function parseMarkdownRow(line) {
+  const trimmed = line.trim();
+  if (!trimmed.includes("|")) return null;
+  const inner = trimmed.replace(/^\|/, "").replace(/\|$/, "");
+  const cells = inner.split("|").map((c) => c.trim());
+  return cells.length >= 2 ? cells : null;
+}
+
+function isMarkdownTableSep(line) {
+  const cells = parseMarkdownRow(line);
+  return Boolean(cells && cells.every((c) => /^:?-{2,}:?$/.test(c)));
+}
+
 function renderMarkdown(text) {
   const root = el("div", { className: "md-body" });
   const lines = String(text || "").replace(/\r\n/g, "\n").split("\n");
@@ -697,6 +829,11 @@ function renderMarkdown(text) {
       root.append(el("pre", {}, el("code", { textContent: codeLines.join("\n") })));
       continue;
     }
+    if (/^\s*(?:---+|\*\*\*+)\s*$/.test(line)) {
+      root.append(el("hr"));
+      i += 1;
+      continue;
+    }
     const h = line.match(/^(#{1,4})\s+(.*)$/);
     if (h) {
       const tag = `h${h[1].length}`;
@@ -704,6 +841,33 @@ function renderMarkdown(text) {
       appendInlineMarkdown(node, h[2]);
       root.append(node);
       i += 1;
+      continue;
+    }
+    if (i + 1 < lines.length && parseMarkdownRow(line) && isMarkdownTableSep(lines[i + 1])) {
+      const headerCells = parseMarkdownRow(line);
+      const thead = el("thead");
+      const htr = el("tr");
+      for (const cell of headerCells) {
+        const th = el("th");
+        appendInlineMarkdown(th, cell);
+        htr.append(th);
+      }
+      thead.append(htr);
+      const tbody = el("tbody");
+      i += 2;
+      while (i < lines.length) {
+        const rowCells = parseMarkdownRow(lines[i]);
+        if (!rowCells) break;
+        const tr = el("tr");
+        for (let c = 0; c < headerCells.length; c++) {
+          const td = el("td");
+          appendInlineMarkdown(td, rowCells[c] ?? "");
+          tr.append(td);
+        }
+        tbody.append(tr);
+        i += 1;
+      }
+      root.append(el("div", { className: "md-table-wrap" }, el("table", {}, thead, tbody)));
       continue;
     }
     if (/^\s*[-*]\s+/.test(line)) {
@@ -717,6 +881,17 @@ function renderMarkdown(text) {
       root.append(ul);
       continue;
     }
+    if (/^\s*\d+\.\s+/.test(line)) {
+      const ol = el("ol");
+      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
+        const li = el("li");
+        appendInlineMarkdown(li, lines[i].replace(/^\s*\d+\.\s+/, ""));
+        ol.append(li);
+        i += 1;
+      }
+      root.append(ol);
+      continue;
+    }
     if (!line.trim()) {
       i += 1;
       continue;
@@ -727,8 +902,11 @@ function renderMarkdown(text) {
       i < lines.length &&
       lines[i].trim() &&
       !lines[i].trim().startsWith("```") &&
+      !/^\s*(?:---+|\*\*\*+)\s*$/.test(lines[i]) &&
       !/^#{1,4}\s+/.test(lines[i]) &&
-      !/^\s*[-*]\s+/.test(lines[i])
+      !/^\s*[-*]\s+/.test(lines[i]) &&
+      !/^\s*\d+\.\s+/.test(lines[i]) &&
+      !(i + 1 < lines.length && parseMarkdownRow(lines[i]) && isMarkdownTableSep(lines[i + 1]))
     ) {
       paraLines.push(lines[i]);
       i += 1;
@@ -1120,6 +1298,8 @@ function wireEvents() {
   };
   $("btn-clear-chat").onclick = () =>
     callTool("sqwakvox_presenter_clear_chat", {}).catch((e) => toast(e.message, true));
+  $("btn-collapse-sidebar").onclick = () => setSidebarCollapsed(true);
+  $("btn-expand-sidebar").onclick = () => setSidebarCollapsed(false);
   $("btn-collapse-chat").onclick = () => setChatCollapsed(true);
   $("btn-expand-chat").onclick = () => {
     setChatCollapsed(false);
@@ -1158,17 +1338,7 @@ function wireEvents() {
   };
 
   for (const button of $("view-tabs").querySelectorAll("button")) {
-    button.onclick = () => {
-      state.view = button.dataset.view;
-      for (const sibling of $("view-tabs").querySelectorAll("button")) {
-        sibling.classList.toggle("active", sibling === button);
-      }
-      const showDoc = state.view === "document";
-      $("document-view").classList.toggle("hidden", !showDoc || Boolean(state.renderedHtml));
-      const htmlView = $("document-html-view");
-      if (htmlView) htmlView.classList.toggle("hidden", !showDoc || !state.renderedHtml);
-      $("agent-view").classList.toggle("hidden", state.view !== "agent");
-    };
+    button.onclick = () => setView(button.dataset.view);
   }
 
   $("tool-run").onclick = runTool;
