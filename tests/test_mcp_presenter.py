@@ -135,6 +135,21 @@ async def test_open_document_rejects_an_empty_source(client: Any) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("session")
+async def test_open_document_rejects_an_unsupported_extension(client: Any) -> None:
+    """The format allowlist applies to MCP ingest, not just the TUI picker."""
+    payload = await _call(client, "sqwakvox_presenter_open_document", source="/tmp/archive.zip")
+    assert payload["ok"] is False
+    assert "Unsupported file type" in payload["error"]
+
+    payload = await _call(
+        client, "sqwakvox_presenter_open_document_sync", source="/tmp/malware.exe"
+    )
+    assert payload["ok"] is False
+    assert "Supported types" in payload["error"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("session")
 async def test_activate_and_close(client: Any) -> None:
     await _call(client, "sqwakvox_presenter_open_document_sync", source="/tmp/a.pdf")
     await _call(client, "sqwakvox_presenter_open_document_sync", source="/tmp/b.pdf")

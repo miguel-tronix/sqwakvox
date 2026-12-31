@@ -22,7 +22,7 @@ SWE_DOMAIN = DocumentDomain(
     display_name="Software Engineering",
     description=(
         "Software-engineering reference material: library docs, PDF/EPUB books "
-        "(e.g. Martin Fowler), and tutorials."
+        "(e.g. Martin Fowler), Office documents (DOCX/PPTX/XLSX), and tutorials."
     ),
     system_instructions=SWE_SYSTEM_INSTRUCTIONS_TEMPLATE,
     user_prompt_template=SWE_USER_PROMPT_TEMPLATE,

@@ -791,3 +791,21 @@ async def test_open_replays_saved_history_only_when_client_opts_in(
     client_b.updates.clear()
     await agent_b.prompt(sid_b, [TextContentBlock(text=f"/open {doc}")])
     assert "Fresh answer" in "".join(client_b.agent_texts(sid_b))
+
+
+@pytest.mark.asyncio
+async def test_open_rejects_an_unsupported_extension(acp_harness: Any, tmp_path: Path) -> None:
+    """A rejected extension fails on the tool card instead of crashing /open."""
+    from acp.schema import ClientCapabilities
+
+    agent, client, _session = acp_harness()
+    await agent.initialize(
+        protocol_version=1,
+        client_capabilities=ClientCapabilities(_meta={"_document": {"version": 1}}),
+        client_info=Implementation(name="sqwakvox-gui", version="0.1.0"),
+    )
+    sid = (await agent.new_session(cwd=str(tmp_path))).session_id
+    await agent.prompt(sid, [TextContentBlock(text="/open /tmp/archive.zip")])
+    out = "".join(client.agent_texts(sid))
+    assert "Failed to open" in out
+    assert "Unsupported file type" in out

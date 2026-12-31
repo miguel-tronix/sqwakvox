@@ -5,7 +5,8 @@ prepares an :class:`~sqwakvox.domains.base.IngestPlan` in the shared docling
 worker and reassembles multi-part sources itself.
 
 * ``build_ingest_plan`` — classify the source (EPUB / docs site / PDF / URL /
-  Markdown) and, for sites, run the crawler (see :mod:`...swe.crawl`).
+  any format in :mod:`sqwakvox.formats`) and, for sites, run the crawler (see
+  :mod:`...swe.crawl`).
 * ``convert`` — run the actual conversion (EPUB chapter loop, site page loop,
   or the shared single-input Docling path).
 * ``postprocess`` — build the payload the TUI/agent consume: TOC, code-block
@@ -28,6 +29,7 @@ from pathlib import Path
 from typing import Any
 
 from sqwakvox.domains.base import IngestPlan
+from sqwakvox.formats import SUPPORTED_EXTENSIONS
 from sqwakvox.models import StructuredDocument
 
 logger = logging.getLogger(__name__)
@@ -84,10 +86,12 @@ def build_ingest_plan(source: str, options: dict[str, Any] | None = None) -> Ing
                 "max_pages": max_pages,
             },
         )
-    if suffix in (".md", ".txt", ".html", ".markdown"):
-        return IngestPlan(
-            kind="single", inputs=[source], metadata={"source_type": suffix.lstrip(".")}
-        )
+    # Known format: label it so the renderer's source badge says "docx"
+    # rather than the generic "file".  These all ride the plain single-input
+    # Docling path — no per-format convert branch needed.
+    label = SUPPORTED_EXTENSIONS.get(suffix)
+    if label is not None:
+        return IngestPlan(kind="single", inputs=[source], metadata={"source_type": label})
     return IngestPlan(kind="single", inputs=[source], metadata={"source_type": "file"})
 
 
@@ -291,14 +295,10 @@ def _convert_epub(controller: Any, source: str, is_cancelled: Any) -> Structured
         if title in seen:
             title = f"{title} ({len(chapters) + 1})"
         seen.add(title)
-        md = controller.convert_html_string(
-            content, name=item_name, is_cancelled=is_cancelled
-        )
+        md = controller.convert_html_string(content, name=item_name, is_cancelled=is_cancelled)
         if not md.strip():
             continue
-        chapter_body = _inline_epub_images(
-            _extract_clean_body(content), item_name, image_map
-        )
+        chapter_body = _inline_epub_images(_extract_clean_body(content), item_name, image_map)
         chapters.append((title, md, chapter_body))
 
     if not chapters:

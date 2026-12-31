@@ -167,6 +167,42 @@ def test_upload_without_file_fails(client: Any) -> None:
     assert client.post("/api/upload", data={"other": "value"}).status_code == 400
 
 
+def test_upload_rejects_unsupported_extension(client: Any) -> None:
+    response = client.post("/api/upload", files={"file": ("malware.exe", b"MZ\x90")})
+    assert response.status_code == 400
+    body = response.json()
+    assert body["ok"] is False
+    assert ".exe" in body["error"]
+    assert ".docx" in body["error"]  # tells the user what is allowed
+
+
+def test_upload_accepts_new_formats(
+    client: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sqwakvox import storage
+
+    monkeypatch.setenv("SQWAKVOX_UPLOADS_DIR", str(tmp_path))
+    for name in ("report.docx", "sheet.xlsx", "deck.pptx", "data.csv", "memo.rtf"):
+        response = client.post("/api/upload", files={"file": (name, b"dummy")})
+        assert response.status_code == 200, name
+        assert response.json()["file_name"] == name
+        assert (storage.uploads_dir() / name).is_file()
+
+
+def test_upload_rejects_files_over_the_size_cap(
+    client: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sqwakvox import formats, storage
+
+    monkeypatch.setenv("SQWAKVOX_UPLOADS_DIR", str(tmp_path))
+    monkeypatch.setattr(formats, "MAX_UPLOAD_BYTES", 1024)
+    response = client.post("/api/upload", files={"file": ("big.docx", b"x" * 4096)})
+    assert response.status_code == 413
+    assert "upload limit" in response.json()["error"]
+    # The oversized file must not be left behind on disk.
+    assert not (storage.uploads_dir() / "big.docx").exists()
+
+
 def test_non_local_hosts_are_refused(session: DocSession) -> None:
     presenter = WebPresenter(session=session, allow_remote=False)
     with TestClient(presenter.app) as client:
@@ -289,6 +325,11 @@ def test_htmx_asset_and_jinja_partials(client: Any, session: DocSession) -> None
     from sqwakvox.models import StructuredDocument
 
     assert client.get("/static/htmx.min.js").status_code == 200
+    assert client.get("/static/vendor/tabulator.min.js").status_code == 200
+    assert client.get("/static/vendor/tabulator.min.css").status_code == 200
+    home_html = client.get("/").text
+    assert 'id="btn-collapse-sidebar"' in home_html
+    assert 'id="grid-view"' in home_html
 
     doc = StructuredDocument(
         file_name="guide.pdf",
