@@ -45,6 +45,7 @@ from sqwakvox import session_registry
 from sqwakvox.domains import get_domain, list_domains
 from sqwakvox.domains.base import LoadedDocument
 from sqwakvox.domains.swe import skills as swe_skills
+from sqwakvox.formats import validate_source
 from sqwakvox.guardrails import AuditLogger
 from sqwakvox.models import AgentResult, ModelProvider, StructuredDocument, extract_message
 from sqwakvox.presenter import Presenter, TaskStatus
@@ -813,6 +814,13 @@ class DocSession:
         source = source.strip()
         if not source:
             raise ValueError("source must not be empty")
+        # Gate every non-TUI entry point (MCP ingest, ACP /open, @file
+        # attachments) on the shared format allowlist so an unsupported
+        # extension fails here with a readable message instead of deep in
+        # the Docling worker.
+        problem = validate_source(source)
+        if problem:
+            raise ValueError(problem)
         normalized_opts = copy.deepcopy(options) if options else {}
         open_key = (source, domain_id, json.dumps(normalized_opts, sort_keys=True, default=str))
         existing = self._inflight_opens.get(open_key)
@@ -1264,9 +1272,7 @@ class DocSession:
         prefetch = await self._prefetch(source, start_page, end_page=end_page)
         return None if prefetch.get("ok") else prefetch
 
-    def _refresh_after_slice_change(
-        self, source: str, loaded: LoadedDocument
-    ) -> dict[str, Any]:
+    def _refresh_after_slice_change(self, source: str, loaded: LoadedDocument) -> dict[str, Any]:
         self._postprocessed_sources.discard(source)
         if source == self._active_source:
             self.doc_context = get_domain(loaded.domain_id).context_for(loaded.structured)

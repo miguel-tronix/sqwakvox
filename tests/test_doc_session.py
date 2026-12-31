@@ -218,6 +218,17 @@ def test_document_detail_without_a_document_raises(session: DocSession) -> None:
         session.document_detail()
 
 
+def test_open_document_gates_unsupported_extensions(session: DocSession) -> None:
+    """The shared allowlist covers MCP/ACP/@file, not just the TUI picker."""
+    with pytest.raises(ValueError, match="Unsupported file type"):
+        session.open_document("/tmp/archive.zip")
+    with pytest.raises(ValueError, match="Supported types"):
+        session.open_document("/tmp/tool.exe")
+    # Allowed formats and URLs still open as before.
+    session.open_document_and_wait("/tmp/report.pdf")
+    session.open_document_and_wait("https://docs.example.com/guide")
+
+
 # --------------------------------------------------------------------- paging
 
 

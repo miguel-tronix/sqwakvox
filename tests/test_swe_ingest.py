@@ -75,6 +75,42 @@ def test_ingest_plan_classification() -> None:
     assert build_ingest_plan("notes.md").metadata["source_type"] == "md"
 
 
+def test_office_formats_ride_the_single_docling_path() -> None:
+    """docx/xlsx/pptx/csv/rtf need no convert branch: they go straight down
+    the shared single-input Docling call, tagged with a real source_type."""
+    from sqwakvox.models import StructuredDocument
+
+    seen: list[str] = []
+
+    class _RecordingController:
+        def convert_document(
+            self, source: str, _is_cancelled: object, _domain_id: str = "financial", **_kw: object
+        ) -> object:
+            seen.append(source)
+            return StructuredDocument(file_name=Path(source).name, raw_markdown="body")
+
+    cases = [
+        ("report.docx", "docx"),
+        ("deck.pptx", "pptx"),
+        ("sheet.xlsx", "xlsx"),
+        ("data.csv", "csv"),
+        ("memo.rtf", "rtf"),
+        ("notes.txt", "txt"),
+        ("page.html", "html"),
+        ("page.markdown", "md"),
+    ]
+    for name, label in cases:
+        plan = build_ingest_plan(name)
+        assert plan.kind == "single"
+        assert plan.metadata["source_type"] == label
+        doc = convert(_RecordingController(), name, plan, lambda: False)
+        assert doc is not None, name
+        assert doc.metadata["source_type"] == label
+        assert doc.metadata["domain_id"] == "swe"
+
+    assert seen == [name for name, _label in cases]
+
+
 def test_epub_convert_concatenates_chapters(tmp_path: Path) -> None:
     epub_path = tmp_path / "test_book.epub"
     _write_minimal_epub(epub_path)

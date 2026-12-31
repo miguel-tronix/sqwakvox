@@ -227,18 +227,43 @@ class WebPresenter:
             if not filename:
                 return JSONResponse({"ok": False, "error": "Invalid filename."}, status_code=400)
             from sqwakvox import storage
+            from sqwakvox.formats import MAX_UPLOAD_BYTES, MAX_UPLOAD_MB, SUPPORTED_EXTENSIONS
 
+            suffix = Path(filename).suffix.lower()
+            if suffix not in SUPPORTED_EXTENSIONS:
+                supported = ", ".join(sorted(SUPPORTED_EXTENSIONS))
+                return JSONResponse(
+                    {
+                        "ok": False,
+                        "error": (
+                            f"Unsupported file type '{suffix or filename}'. "
+                            f"Supported types: {supported}."
+                        ),
+                    },
+                    status_code=400,
+                )
             uploads_dir = storage.uploads_dir()
             uploads_dir.mkdir(parents=True, exist_ok=True)
             target = uploads_dir / filename
+            written = 0
             try:
                 with target.open("wb") as fh:
                     while chunk := await upload.read(1024 * 1024):
+                        written += len(chunk)
+                        if written > MAX_UPLOAD_BYTES:
+                            break
                         fh.write(chunk)
             except Exception as exc:
                 logger.error("Failed to write uploaded file %s: %s", target, exc, exc_info=True)
                 return JSONResponse(
                     {"ok": False, "error": f"Failed to save file: {exc}"}, status_code=500
+                )
+            if written > MAX_UPLOAD_BYTES:
+                # Streamed, so the oversized file is never fully on disk.
+                target.unlink(missing_ok=True)
+                return JSONResponse(
+                    {"ok": False, "error": f"File exceeds the {MAX_UPLOAD_MB} MB upload limit."},
+                    status_code=413,
                 )
             return JSONResponse({"ok": True, "path": str(target.resolve()), "file_name": filename})
 

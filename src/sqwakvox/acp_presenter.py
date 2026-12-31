@@ -257,7 +257,8 @@ def _available_commands() -> list[AvailableCommand]:
     return [
         _cmd(
             "open",
-            "Ingest and open a document (PDF, EPUB, Markdown, or URL)",
+            "Ingest and open a document (PDF, EPUB, DOCX/PPTX/XLSX, CSV, "
+            "RTF, Markdown, HTML, or URL)",
             "<path-or-url> [financial|swe]",
         ),
         _cmd("show", "Show the active document or current PDF page contents", "[full|rendered]"),
@@ -705,9 +706,7 @@ class SqwakvoxACPAgent:
         state.domain_id = domain_id
         await self._send_update(session_id, CurrentModeUpdate(current_mode_id=domain_id))
 
-    async def _emit_config_update(
-        self, session_id: str, state: _ACPSessionState
-    ) -> list[Any]:
+    async def _emit_config_update(self, session_id: str, state: _ACPSessionState) -> list[Any]:
         state.updated_at = _utc_now_iso()
         options = self._build_config_options(state)
         await self._send_update(session_id, ConfigOptionUpdate(config_options=options))
@@ -951,9 +950,7 @@ class SqwakvoxACPAgent:
         self, session_id: str, state: _ACPSessionState, args: list[str]
     ) -> PromptResponse:
         if not args:
-            await self._send_agent_text(
-                session_id, "Usage: `/open <path-or-url> [financial|swe]`"
-            )
+            await self._send_agent_text(session_id, "Usage: `/open <path-or-url> [financial|swe]`")
             return PromptResponse(stop_reason="end_turn")
         flag_args = {a.lower() for a in args[1:] if a.startswith("-")}
         pos_args = [a for a in args[1:] if not a.startswith("-")]
@@ -1299,7 +1296,15 @@ class SqwakvoxACPAgent:
             return PromptResponse(stop_reason="end_turn")
         tool_id = f"{prefix}-{uuid.uuid4().hex[:8]}"
         await self._send_tool_start(session_id, tool_id, title, kind=kind)
-        job = job_fn()
+        try:
+            job = job_fn()
+        except Exception as exc:
+            # e.g. DocSession.open_document rejecting an unsupported extension
+            # — report it on the tool card instead of crashing the handler.
+            err = str(exc) or fail_label
+            await self._send_tool_done(session_id, tool_id, "failed", err)
+            await self._send_agent_text(session_id, f"{fail_label}: {err}")
+            return PromptResponse(stop_reason="end_turn")
         result, cancelled = await self._await_job_with_events(
             session_id, state, job, forward_chat=False
         )
@@ -1418,9 +1423,7 @@ class SqwakvoxACPAgent:
         self, session_id: str, state: _ACPSessionState, direction: str
     ) -> PromptResponse:
         active_source = self._session.active_source()
-        loaded_before = (
-            self._session.loaded_documents.get(active_source) if active_source else None
-        )
+        loaded_before = self._session.loaded_documents.get(active_source) if active_source else None
         prev_len = len(loaded_before.structured.raw_markdown or "") if loaded_before else 0
 
         outcome = await self._run_tool_job(

@@ -589,8 +589,18 @@ class AppController:
             return True
         if stripped.startswith(
             (
-                ">>> ", "$ ", "fn ", "def ", "class ", "import ",
-                "from ", "use ", "let ", "pub ", "async ", "return ",
+                ">>> ",
+                "$ ",
+                "fn ",
+                "def ",
+                "class ",
+                "import ",
+                "from ",
+                "use ",
+                "let ",
+                "pub ",
+                "async ",
+                "return ",
             )
         ):
             return True
@@ -605,12 +615,7 @@ class AppController:
             return ""
         out = lines[0]
         for nxt in lines[1:]:
-            if (
-                len(out) >= 2
-                and out.endswith("-")
-                and out[-2].islower()
-                and nxt[:1].islower()
-            ):
+            if len(out) >= 2 and out.endswith("-") and out[-2].islower() and nxt[:1].islower():
                 out = out[:-1] + nxt
             else:
                 out = f"{out} {nxt}"
@@ -633,7 +638,9 @@ class AppController:
 
         def flush_para() -> None:
             if para_buf:
-                html_blocks.append(f"<p>{html.escape(AppController._join_prose_lines(para_buf))}</p>")
+                html_blocks.append(
+                    f"<p>{html.escape(AppController._join_prose_lines(para_buf))}</p>"
+                )
                 para_buf.clear()
 
         def flush_code() -> None:

@@ -6,7 +6,7 @@ import json
 import logging
 import os
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -38,6 +38,7 @@ from textual.worker import Worker
 from sqwakvox.domains import get_domain, list_domains
 from sqwakvox.domains.base import LoadedDocument
 from sqwakvox.domains.swe import skills as swe_skills
+from sqwakvox.formats import is_supported, validate_source
 from sqwakvox.guardrails import AuditLogger
 from sqwakvox.models import AgentResult, ModelProvider, StructuredDocument, extract_message
 from sqwakvox.presenter import Presenter, TaskStatus
@@ -320,6 +321,19 @@ FileSelectModal {
     padding: 1;
 }
 
+#goto-row {
+    height: auto;
+    margin-top: 1;
+}
+
+#goto-row Input {
+    width: 1fr;
+}
+
+#goto-row Button {
+    margin-left: 1;
+}
+
 #file-tree {
     height: 1fr;
     border: solid $secondary;
@@ -337,27 +351,109 @@ FileSelectModal {
 """
 
 
+class DocumentTree(DirectoryTree):
+    """Whole-filesystem document picker: directories plus only the file
+    types :mod:`sqwakvox.formats` allows, so an unsupported file cannot be
+    picked in the first place."""
+
+    def filter_paths(self, paths: Iterable[Path]) -> Iterable[Path]:
+        for path in paths:
+            if path.is_dir() or is_supported(str(path)):
+                yield path
+
+
 class FileSelectModal(ModalScreen[Path]):
+    """Pick a document from anywhere on the filesystem.
+
+    The tree is rooted at ``/`` (the old picker was rooted at the cwd, so
+    nothing outside it could be reached) and a path box jumps straight to
+    any location — the tree expands from its root down to that path.
+    """
+
     def compose(self) -> ComposeResult:
         with Vertical(id="modal-container"):
             yield Label("[bold]Select a Document File[/bold]")
-            yield DirectoryTree("./", id="file-tree")
+            with Horizontal(id="goto-row"):
+                yield Input(
+                    value=str(Path.home()),
+                    placeholder="Jump to path, e.g. /home/you/docs",
+                    id="goto-path",
+                )
+                yield Button("Go", variant="primary", id="btn-goto")
+            yield DocumentTree(Path("/"), id="file-tree")
             with Horizontal(id="modal-buttons"):
                 yield Button("Cancel", variant="error", id="btn-cancel")
                 yield Button("Select", variant="success", id="btn-select")
 
+    async def on_mount(self) -> None:
+        # Land somewhere sensible instead of dumping the user at "/".
+        await self._reveal(Path.home())
+
     def on_directory_tree_file_selected(self, event: DirectoryTree.FileSelected) -> None:
         self.dismiss(event.path)
 
-    def on_button_pressed(self, event: Button.Pressed) -> None:
+    async def on_input_submitted(self, event: Input.Submitted) -> None:
+        if event.input.id == "goto-path":
+            await self._goto(event.input.value)
+
+    async def on_button_pressed(self, event: Button.Pressed) -> None:
         if event.button.id == "btn-cancel":
             self.dismiss(None)
+        elif event.button.id == "btn-goto":
+            await self._goto(self.query_one("#goto-path", Input).value)
         elif event.button.id == "btn-select":
-            tree = self.query_one("#file-tree", DirectoryTree)
+            tree = self.query_one("#file-tree", DocumentTree)
             if tree.cursor_node and tree.cursor_node.data:
                 path = tree.cursor_node.data.path
                 if path.is_file():
                     self.dismiss(path)
+
+    async def _goto(self, raw: str) -> None:
+        """Jump the tree to *raw* (``~`` expanded); a no-op if it doesn't exist."""
+        target = Path(raw).expanduser()
+        if not target.exists():
+            return
+        await self._reveal(target)
+
+    async def _reveal(self, target: Path) -> None:
+        """Expand the tree from its root down to *target* and move the cursor there.
+
+        ``DirectoryTree`` loads children lazily, so each level is awaited
+        before the next one is searched.  When *target* is a file, its parent
+        is the last level revealed and the cursor lands on the file itself.
+        """
+        tree = self.query_one("#file-tree", DocumentTree)
+        try:
+            target = target.resolve()
+        except OSError:
+            return
+        cursor = tree.root
+        for part in target.parts[1:]:
+            if cursor.data is not None and cursor.data.path.is_dir():
+                cursor.expand()
+            child = await self._child_named(cursor, part)
+            if child is None:
+                break
+            cursor = child
+        if cursor.data is not None and cursor.data.path.is_dir():
+            cursor.expand()
+        tree.move_cursor(cursor)
+
+    @staticmethod
+    async def _child_named(node: Any, name: str) -> Any:
+        """Wait for *node*'s children to load, then return the one named *name*.
+
+        ``DirEntry.loaded`` flips to True when the load is merely *queued*, so
+        polling it would race and stop one level short; wait for the children
+        themselves instead (a genuinely missing name costs the full timeout).
+        """
+        for _ in range(250):  # ~5 s worst case on a slow filesystem
+            for child in node.children:
+                data = child.data
+                if data is not None and Path(data.path).name == name:
+                    return child
+            await asyncio.sleep(0.02)
+        return None
 
 
 class SqwakvoxApp(App[None]):
@@ -1058,6 +1154,13 @@ class SqwakvoxApp(App[None]):
     def _handle_parse(self) -> None:
         source = self.query_one("#doc-source", Input).value.strip()
         if not source:
+            return
+
+        # Same allowlist as /api/upload and DocSession.open_document, so the
+        # TUI fails fast with a readable message rather than a Docling error.
+        problem = validate_source(source)
+        if problem:
+            self.write_chat_message(f"[bold red]{escape(problem)}[/bold red]", persist=False)
             return
 
         # Only block a duplicate parse of the *same* source; different

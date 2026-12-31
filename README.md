@@ -12,7 +12,7 @@
 [![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-blue)](https://python.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
-Sqwakvox is a multi-document assistant application with terminal and web interfaces. It uses IBM Docling to read documents such as PDFs, EPUBs, and web pages. It connects to language models through LangChain and Mozilla `any-llm`. The application enforces domain-specific guardrails, document rendering, and tools.
+Sqwakvox is a multi-document assistant application with terminal and web interfaces. It uses IBM Docling to read documents such as PDFs, Office files (DOCX/PPTX/XLSX), EPUBs, and web pages. It connects to language models through LangChain and Mozilla `any-llm`. The application enforces domain-specific guardrails, document rendering, and tools.
 
 - **Financial** — Tables, sparkline trends, numerical cross-validation, and calculation tools.
 - **Software Engineering (SWE)** — Library documentation and engineering books. It builds table-of-contents and code-block indexes. It creates reusable skill files during chat.
@@ -26,7 +26,7 @@ Sqwakvox is a multi-document assistant application with terminal and web interfa
 - **3-Pane TUI**: The terminal interface provides a sidebar, a document render pane, and a chat log. Large PDFs load page slice by page slice: jump to any page, load earlier or later slices with the pager buttons, and collapse the chat panel to a narrow rail (`Ctrl+T`).
 - **Web Presenter**: The browser interface provides the same 3-pane layout. It displays live progress through Server-Sent Events (SSE). 24 MCP tools expose the presenter API.
 - **Multiple expert types**: Select the agent expert type when you load a document. Each document tab keeps its own domain rules, prompts, and tools.
-- **Docling Integration**: The application parses local PDF, EPUB, and Markdown files and remote URLs. It can crawl documentation websites for multi-page documentation.
+- **Docling Integration**: The application parses local PDF, EPUB, DOCX, PPTX, XLSX, CSV, RTF, Markdown, HTML, and plain-text files, plus remote URLs. It can crawl documentation websites for multi-page documentation. Any other extension is rejected up front by the shared allowlist in `sqwakvox.formats`.
 - **Multi-Model Support**: The application connects to OpenAI, Anthropic, Mistral, and Gemini models.
 - **Input Guardrails**: Mozilla `any-guardrail` blocks prompt injection attacks before queries reach the model.
 - **PII Redaction**: The system redacts Social Security numbers, credit cards, bank accounts, and email addresses.
@@ -137,8 +137,8 @@ Each open document uses the selected expert type. You can open multiple document
 
 | Domain | Supported Sources | Features |
 |---|---|---|
-| Financial | PDF, tables | Math cross-validation, sparklines, calculation tools |
-| SWE | PDF, EPUB, documentation URLs, Markdown | Table of contents, code-block index, prompt injection scan, secret redaction, skills, chunked retrieval |
+| Financial | PDF, XLSX/CSV, tables | Math cross-validation, sparklines, calculation tools |
+| SWE | PDF, EPUB, DOCX/PPTX/XLSX, CSV, RTF, documentation URLs, Markdown, HTML | Table of contents, code-block index, prompt injection scan, secret redaction, skills, chunked retrieval |
 
 #### SWE skills
 
@@ -278,7 +278,7 @@ Capabilities exposed over ACP:
 
 - **Domain & model pickers**: Session modes and config options map to the registered expert domains (`financial`, `swe`) and LLM models. Choosing a model in the client's picker (or `/model <provider:model>`) applies to that ACP session.
 - **Per-session API keys**: `/key <provider> <api-key>` stores a provider key in memory for the current ACP session, and `/key <api-key>` uses the current model's provider. `/key` lists key status, and `/key clear [provider]` removes keys. Keys are never written to disk or echoed back. Prefer the launch-time environment variables for unattended deployments; some ACP clients keep the prompt text in their own transcript.
-- **File attachments**: Attach local PDF, EPUB, or Markdown files (`@file` / resource blocks) to ingest and activate them automatically with live tool-call progress cards.
+- **File attachments**: Attach local PDF, EPUB, Office (DOCX/PPTX/XLSX), CSV, RTF, or Markdown/HTML/text files (`@file` / resource blocks) to ingest and activate them automatically with live tool-call progress cards.
 - **Slash commands**: `/open`, `/show` (`full` / `rendered`), `/docs`, `/switch`, `/close`, `/page`, `/more`, `/validate`, `/search`, `/skills`, `/clear`, `/model`, `/key`, `/status`, and `/help`.
 - **Live updates & cancellation**: Progress and guardrail notices stream as thought chunks, answers stream as message chunks, and `session/cancel` revokes the active `DocSession` job cleanly.
 

@@ -231,7 +231,8 @@ def sqwakvox_presenter_list_documents() -> str:
 @mcp.tool(
     name="sqwakvox_presenter_open_document",
     description=(
-        "Ingest a document (local PDF/EPUB/Markdown path, URL, or crawlable "
+        "Ingest a document (local PDF/EPUB/DOCX/PPTX/XLSX/CSV/RTF/Markdown/"
+        "HTML/TXT path, URL, or crawlable "
         "docs site) with Docling and make it the active document. Args: "
         "source (path or URL), domain_id ('financial' or 'swe', default "
         "'financial'), crawl (bool, SWE docs sites only). Returns a job_id "
@@ -248,7 +249,12 @@ def sqwakvox_presenter_open_document(
 
     def _run() -> str:
         options = {"crawl": True} if crawl else None
-        job = _session().open_document(source, domain_id, options)
+        try:
+            job = _session().open_document(source, domain_id, options)
+        except ValueError as exc:
+            # Unsupported extension / empty source: return it as a readable
+            # tool error the model can act on, not a protocol-level failure.
+            return _json({"ok": False, "error": str(exc)})
         return _json({"ok": True, "job_id": job.job_id, "kind": job.kind, "source": source})
 
     return _trace("sqwakvox_presenter_open_document", _run)
@@ -278,6 +284,8 @@ def sqwakvox_presenter_open_document_sync(
             )
         except TimeoutError:
             return _json({"ok": False, "error": "Timed out waiting for the document to parse."})
+        except ValueError as exc:
+            return _json({"ok": False, "error": str(exc)})
         return _json(result)
 
     return _trace("sqwakvox_presenter_open_document_sync", _run)
